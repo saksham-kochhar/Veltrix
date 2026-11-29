@@ -1,62 +1,47 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
+
+    function isOwner(uid) {
+      return request.auth != null && request.auth.uid == uid;
+    }
+
+    function planNotUpgraded() {
+      return request.resource.data.plan == resource.data.plan
+        || request.resource.data.plan == 'free';
+    }
+
+    function deleteFlagNotCleared() {
+      return request.resource.data.isDeleted == resource.data.isDeleted
+        || request.resource.data.isDeleted == true;
+    }
+
     match /users/{userId} {
-      allow read, write: if request.auth != null && request.auth.uid == userId;
+      allow get: if isOwner(userId);
+
+      // New profiles must start on free. Email must match the Auth token.
+      // Paid plans and un-delete are backend-only.
+      allow create: if isOwner(userId)
+        && request.resource.data.plan == 'free'
+        && request.resource.data.isDeleted == false
+        && request.auth.token.email != null
+        && request.resource.data.email.lower() == request.auth.token.email.lower();
+
+      allow update: if isOwner(userId)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+             'firstname', 'lastname', 'phoneNumber', 'gender', 'age',
+             'onboardcomplete', 'plan',
+             'profileSummary', 'summarizedChatCount', 'updatedAt',
+             'isDeleted', 'deletedAt'
+           ])
+        && planNotUpgraded()
+        && deleteFlagNotCleared();
+
+      allow delete: if false;
 
       match /chats/{chatId} {
-        allow read, write: if request.auth != null && request.auth.uid == userId;
+        allow read, write: if isOwner(userId);
       }
-
-      // Security data: FastAPI backend only (Firebase Admin SDK). No client SDK access.
-      match /sessions/{sessionId} {
-        allow read, write: if false;
-      }
-
-      match /login_events/{eventId} {
-        allow read, write: if false;
-      }
-
-      match /security_events/{eventId} {
-        allow read, write: if false;
-      }
-
-      match /security_prefs/{docId} {
-        allow read, write: if false;
-      }
-
-      match /notification_prefs/{docId} {
-        allow read, write: if false;
-      }
-
-      match /push_tokens/{tokenId} {
-        allow read, write: if false;
-      }
-
-      match /notification_log/{docId} {
-        allow read, write: if false;
-      }
-    }
-
-    match /wallets/{document=**} {
-      allow read, write: if false;
-    }
-    match /reservations/{document=**} {
-      allow read, write: if false;
-    }
-    match /usage_logs/{document=**} {
-      allow read, write: if false;
-    }
-    match /model_costs/{document=**} {
-      allow read, write: if false;
-    }
-
-    match /mail/{mailId} {
-      allow read, write: if false;
-    }
-
-    match /login_throttle/{docId} {
-      allow read, write: if false;
     }
   }
 }

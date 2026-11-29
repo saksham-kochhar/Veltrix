@@ -5,7 +5,7 @@ plugins {
 }
 
 android {
-    namespace = "com.example.cherryai"
+    namespace = "com.fragmentbuilds.cherryai"
     compileSdk {
         version = release(36) {
             minorApiLevel = 1
@@ -13,7 +13,7 @@ android {
     }
 
     defaultConfig {
-        applicationId = "com.example.cherryai"
+        applicationId = "com.fragmentbuilds.cherryai"
         minSdk = 30
         targetSdk = 36
         versionCode = 1
