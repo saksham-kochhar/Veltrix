@@ -106,6 +106,43 @@ fun AssistantMarkdownContent(
 }
 
 @Composable
+fun StreamingAssistantMarkdownContent(
+    markdown: String,
+    textColor: Color,
+    linkColor: Color,
+    baseStyle: TextStyle,
+    codeBackgroundHint: Color = Color(0xFFE0E0EA)
+) {
+    val normalized = normalizeChatMarkdown(markdown)
+    val blocks = normalized.split("\n\n")
+    val completedCount = if (normalized.endsWith("\n\n")) blocks.size else (blocks.size - 1).coerceAtLeast(0)
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        blocks.take(completedCount).forEachIndexed { index, block ->
+            AssistantMarkdownContent(
+                markdown = block,
+                textColor = textColor,
+                linkColor = linkColor,
+                baseStyle = baseStyle,
+                codeBackgroundHint = codeBackgroundHint
+            )
+            if (index < completedCount - 1) {
+                androidx.compose.foundation.layout.Spacer(Modifier.padding(top = 2.dp))
+            }
+        }
+        val active = blocks.drop(completedCount).joinToString("\n\n")
+        if (active.isNotEmpty()) {
+            androidx.compose.material3.Text(
+                text = active,
+                color = textColor,
+                style = baseStyle,
+                softWrap = true
+            )
+        }
+    }
+}
+
+@Composable
 private fun ChatWrappedMarkdownTable(
     content: String,
     node: ASTNode,

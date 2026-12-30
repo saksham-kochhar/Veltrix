@@ -1,5 +1,6 @@
 package com.fragmentbuilds.cherryai.Screen
 
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
@@ -18,6 +19,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.outlined.Email
+import androidx.compose.material.icons.outlined.Language
+import androidx.compose.material.icons.outlined.Lightbulb
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material3.Card
@@ -45,7 +48,28 @@ import com.fragmentbuilds.cherryai.cherryAiViewModel
 import com.fragmentbuilds.cherryai.Navigation.Routes
 import com.fragmentbuilds.cherryai.ui.theme.cherryUiColors
 
-private const val SUPPORT_EMAIL = "support@example.com"
+const val SUPPORT_EMAIL = "support@aicherry.in"
+const val DEVELOPER_EMAIL = "developer@aicherry.in"
+const val WEBSITE_URL = "https://aicherry.in"
+const val PRIVACY_POLICY_URL = "$WEBSITE_URL/privacy-policy"
+const val TERMS_OF_SERVICE_URL = "$WEBSITE_URL/terms-of-service"
+
+private fun openEmail(context: Context, to: String, subject: String, body: String) {
+    val intent = Intent(Intent.ACTION_SENDTO).apply {
+        data = Uri.parse("mailto:$to")
+        putExtra(Intent.EXTRA_SUBJECT, subject)
+        putExtra(Intent.EXTRA_TEXT, body)
+    }
+    runCatching { context.startActivity(intent) }.onFailure {
+        Toast.makeText(context, "No email app found", Toast.LENGTH_SHORT).show()
+    }
+}
+
+private fun openUrl(context: Context, url: String) {
+    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }.onFailure {
+        Toast.makeText(context, "No browser found", Toast.LENGTH_SHORT).show()
+    }
+}
 
 @Composable
 fun HelpSupportScreen(navController: NavHostController, viewModel: cherryAiViewModel) {
@@ -79,15 +103,12 @@ fun HelpSupportScreen(navController: NavHostController, viewModel: cherryAiViewM
         item {
             Card(
                 modifier = Modifier.fillMaxWidth().clickable {
-                    val body = "Hello Cherry AI Support,\n\nPlease describe your issue here.\n\nAccount email: ${profile?.email.orEmpty()}\nApp: Cherry AI Android"
-                    val intent = Intent(Intent.ACTION_SENDTO).apply {
-                        data = Uri.parse("mailto:$SUPPORT_EMAIL")
-                        putExtra(Intent.EXTRA_SUBJECT, "Cherry AI support request")
-                        putExtra(Intent.EXTRA_TEXT, body)
-                    }
-                    runCatching { context.startActivity(intent) }.onFailure {
-                        Toast.makeText(context, "No email app found", Toast.LENGTH_SHORT).show()
-                    }
+                    openEmail(
+                        context,
+                        SUPPORT_EMAIL,
+                        "Cherry AI support request",
+                        "Hello Cherry AI Support,\n\nPlease describe your issue here.\n\nAccount email: ${profile?.email.orEmpty()}\nApp: Cherry AI Android"
+                    )
                 },
                 shape = RoundedCornerShape(20.dp),
                 colors = CardDefaults.cardColors(containerColor = if (ui.isDark) Color(0xFF29223F) else Color(0xFFEDE9FF))
@@ -98,6 +119,42 @@ fun HelpSupportScreen(navController: NavHostController, viewModel: cherryAiViewM
                         Text("Email support", fontWeight = FontWeight.Bold, color = ui.textPrimary)
                         Text(SUPPORT_EMAIL, color = ui.accent, modifier = Modifier.padding(top = 3.dp))
                         Text("Available 24/7", color = ui.textMuted, modifier = Modifier.padding(top = 3.dp))
+                    }
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            Card(
+                modifier = Modifier.fillMaxWidth().clickable {
+                    openEmail(
+                        context,
+                        DEVELOPER_EMAIL,
+                        "Cherry AI feedback",
+                        "Hello Cherry AI team,\n\nI'd like to share a suggestion / feedback:\n\n\nAccount email: ${profile?.email.orEmpty()}\nApp: Cherry AI Android"
+                    )
+                },
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = ui.card)
+            ) {
+                Row(Modifier.fillMaxWidth().padding(20.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Outlined.Lightbulb, contentDescription = null, tint = ui.accent)
+                    Column(Modifier.padding(start = 14.dp).weight(1f)) {
+                        Text("Suggestions & feedback", fontWeight = FontWeight.Bold, color = ui.textPrimary)
+                        Text(DEVELOPER_EMAIL, color = ui.accent, modifier = Modifier.padding(top = 3.dp))
+                        Text("Share ideas or feedback with the developers", color = ui.textMuted, modifier = Modifier.padding(top = 3.dp))
+                    }
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            Card(
+                modifier = Modifier.fillMaxWidth().clickable { openUrl(context, WEBSITE_URL) },
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = ui.card)
+            ) {
+                Row(Modifier.fillMaxWidth().padding(20.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Outlined.Language, contentDescription = null, tint = ui.accent)
+                    Column(Modifier.padding(start = 14.dp).weight(1f)) {
+                        Text("Visit our website", fontWeight = FontWeight.Bold, color = ui.textPrimary)
+                        Text("aicherry.in", color = ui.accent, modifier = Modifier.padding(top = 3.dp))
                     }
                 }
             }
@@ -120,10 +177,7 @@ fun HelpSupportScreen(navController: NavHostController, viewModel: cherryAiViewM
         item {
             Spacer(Modifier.height(12.dp))
             Card(
-                modifier = Modifier.fillMaxWidth().clickable {
-                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://cherryai.app/privacy-policy"))
-                    runCatching { context.startActivity(intent) }
-                },
+                modifier = Modifier.fillMaxWidth().clickable { openUrl(context, PRIVACY_POLICY_URL) },
                 shape = RoundedCornerShape(20.dp),
                 colors = CardDefaults.cardColors(containerColor = ui.card)
             ) {
@@ -134,10 +188,7 @@ fun HelpSupportScreen(navController: NavHostController, viewModel: cherryAiViewM
             }
             Spacer(Modifier.height(12.dp))
             Card(
-                modifier = Modifier.fillMaxWidth().clickable {
-                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://cherryai.app/terms-of-service"))
-                    runCatching { context.startActivity(intent) }
-                },
+                modifier = Modifier.fillMaxWidth().clickable { openUrl(context, TERMS_OF_SERVICE_URL) },
                 shape = RoundedCornerShape(20.dp),
                 colors = CardDefaults.cardColors(containerColor = ui.card)
             ) {

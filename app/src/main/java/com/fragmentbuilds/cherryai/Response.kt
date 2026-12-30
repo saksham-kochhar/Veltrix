@@ -2,7 +2,9 @@ package com.fragmentbuilds.cherryai
 
 data class Response(
     val message : String,
-    val Role : String
+    val Role : String,
+    /** Set on a User message that could not be sent/answered; the UI shows it with Retry. */
+    val error : String? = null
 )
 
 /** True when the model bubble is a rate/credit limit from the server (show offline fallback). */

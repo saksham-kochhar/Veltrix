@@ -73,6 +73,7 @@ import com.fragmentbuilds.cherryai.Authstate
 import com.fragmentbuilds.cherryai.Navigation.Routes
 import com.fragmentbuilds.cherryai.R
 import com.fragmentbuilds.cherryai.cherryAiViewModel
+import com.fragmentbuilds.cherryai.ui.theme.cherryUiColors
 
 fun isValidEmail(email: String): Boolean {
     return android.util.Patterns.EMAIL_ADDRESS.matcher(email).matches()
@@ -95,7 +96,8 @@ fun AuthScreen(
     val context = LocalContext.current
 
     val authstate by viewModel.authstate.observeAsState(Authstate.Unauthenticated)
-    val primaryBlue = Color(0xFF5A4CFF)
+    val uiColors = cherryUiColors()
+    val primaryBlue = uiColors.accent
 
     val indicatorOffset by animateFloatAsState(
         targetValue = if (selectedTab == 0) 0f else 0.5f,
@@ -194,7 +196,7 @@ fun AuthScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color(0xFFF8F8FC))
+            .background(uiColors.pageBackground)
     ) {
         Column(
             modifier = Modifier
@@ -204,16 +206,16 @@ fun AuthScreen(
         ) {
             Spacer(modifier = Modifier.height(45.dp))
 
-            Text("Cherry AI", fontSize = 34.sp, fontWeight = FontWeight.Bold, color = Color(0xFF14143A))
+            Text("Cherry AI", fontSize = 34.sp, fontWeight = FontWeight.Bold, color = uiColors.textPrimary)
             Spacer(modifier = Modifier.height(8.dp))
-            Text("Connected or Not", color = Color.Gray, fontSize = 16.sp)
+            Text("Connected or Not", color = uiColors.textMuted, fontSize = 16.sp)
             Spacer(modifier = Modifier.height(40.dp))
 
             Row(modifier = Modifier.fillMaxWidth()) {
                 listOf("Log In", "Sign Up").forEachIndexed { index, title ->
                     Text(
                         text = title,
-                        color = if (selectedTab == index) primaryBlue else Color.Gray,
+                        color = if (selectedTab == index) primaryBlue else uiColors.textMuted,
                         fontWeight = FontWeight.SemiBold,
                         fontSize = 22.sp,
                         modifier = Modifier
@@ -231,7 +233,7 @@ fun AuthScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(2.dp)
-                    .background(Color.LightGray.copy(alpha = 0.3f))
+                    .background(uiColors.divider)
             ) {
                 Box(
                     modifier = Modifier
@@ -251,14 +253,18 @@ fun AuthScreen(
                     viewModel.resetState()
                 },
                 colors = TextFieldDefaults.colors(
-                    focusedTextColor = Color(0xFF1A1A2E),
-                    unfocusedTextColor = Color(0xFF1A1A2E),
-                    focusedPlaceholderColor = Color(0xFF9E9E9E),
-                    unfocusedPlaceholderColor = Color(0xFF9E9E9E),
-                    focusedIndicatorColor = Color(0xFF5C6BC0),
-                    unfocusedIndicatorColor = Color(0xFFBDBDBD),
-                    focusedContainerColor = Color.White,
-                    unfocusedContainerColor = Color.White,
+                    focusedTextColor = uiColors.textPrimary,
+                    unfocusedTextColor = uiColors.textPrimary,
+                    focusedPlaceholderColor = uiColors.textPlaceholder,
+                    unfocusedPlaceholderColor = uiColors.textPlaceholder,
+                    focusedLeadingIconColor = uiColors.iconMuted,
+                    unfocusedLeadingIconColor = uiColors.iconMuted,
+                    focusedTrailingIconColor = uiColors.iconMuted,
+                    unfocusedTrailingIconColor = uiColors.iconMuted,
+                    focusedIndicatorColor = primaryBlue,
+                    unfocusedIndicatorColor = uiColors.composerBorder,
+                    focusedContainerColor = uiColors.surface,
+                    unfocusedContainerColor = uiColors.surface,
                 ),
                 leadingIcon = { Icon(Icons.Outlined.Email, null) },
                 trailingIcon = {
@@ -287,14 +293,18 @@ fun AuthScreen(
                 },
                 leadingIcon = { Icon(Icons.Outlined.Lock, null) },
                 colors = TextFieldDefaults.colors(
-                    focusedTextColor = Color(0xFF1A1A2E),
-                    unfocusedTextColor = Color(0xFF1A1A2E),
-                    focusedPlaceholderColor = Color(0xFF9E9E9E),
-                    unfocusedPlaceholderColor = Color(0xFF9E9E9E),
-                    focusedIndicatorColor = Color(0xFF5C6BC0),
-                    unfocusedIndicatorColor = Color(0xFFBDBDBD),
-                    focusedContainerColor = Color.White,
-                    unfocusedContainerColor = Color.White,
+                    focusedTextColor = uiColors.textPrimary,
+                    unfocusedTextColor = uiColors.textPrimary,
+                    focusedPlaceholderColor = uiColors.textPlaceholder,
+                    unfocusedPlaceholderColor = uiColors.textPlaceholder,
+                    focusedLeadingIconColor = uiColors.iconMuted,
+                    unfocusedLeadingIconColor = uiColors.iconMuted,
+                    focusedTrailingIconColor = uiColors.iconMuted,
+                    unfocusedTrailingIconColor = uiColors.iconMuted,
+                    focusedIndicatorColor = primaryBlue,
+                    unfocusedIndicatorColor = uiColors.composerBorder,
+                    focusedContainerColor = uiColors.surface,
+                    unfocusedContainerColor = uiColors.surface,
                 ),
                 trailingIcon = {
                     IconButton(onClick = { passwordVisible = !passwordVisible }) {
@@ -331,20 +341,34 @@ fun AuthScreen(
                     },
                     visualTransformation = if (confirmPasswordVisible) VisualTransformation.None else PasswordVisualTransformation(),
                     placeholder = { Text("Confirm Password") },
+                    colors = TextFieldDefaults.colors(
+                        focusedTextColor = uiColors.textPrimary,
+                        unfocusedTextColor = uiColors.textPrimary,
+                        focusedPlaceholderColor = uiColors.textPlaceholder,
+                        unfocusedPlaceholderColor = uiColors.textPlaceholder,
+                        focusedLeadingIconColor = uiColors.iconMuted,
+                        unfocusedLeadingIconColor = uiColors.iconMuted,
+                        focusedTrailingIconColor = uiColors.iconMuted,
+                        unfocusedTrailingIconColor = uiColors.iconMuted,
+                        focusedIndicatorColor = primaryBlue,
+                        unfocusedIndicatorColor = uiColors.composerBorder,
+                        focusedContainerColor = uiColors.surface,
+                        unfocusedContainerColor = uiColors.surface,
+                    ),
                     shape = RoundedCornerShape(18.dp),
                     modifier = Modifier.fillMaxWidth().height(64.dp),
                     singleLine = true
                 )
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) {
                     Checkbox(checked = ageConfirmed, onCheckedChange = { ageConfirmed = it })
-                    Text("I confirm that I am 18 or older.", fontSize = 13.sp, color = Color(0xFF6B6B78))
+                    Text("I confirm that I am 18 or older.", fontSize = 13.sp, color = uiColors.textMuted)
                 }
                 Text(
                     "By signing up, you agree to the Terms and Privacy Policy.",
                     fontSize = 12.sp,
                     color = primaryBlue,
                     modifier = Modifier.clickable {
-                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://cherryai.app/terms-of-service")))
+                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(TERMS_OF_SERVICE_URL)))
                     }.padding(start = 12.dp, top = 2.dp)
                 )
             }
@@ -423,7 +447,7 @@ fun AuthScreen(
 
             Row(verticalAlignment = Alignment.CenterVertically) {
                 HorizontalDivider(modifier = Modifier.weight(1f))
-                Text(text = "  or  ", color = Color.Gray)
+                Text(text = "  or  ", color = uiColors.textMuted)
                 HorizontalDivider(modifier = Modifier.weight(1f))
             }
 
@@ -433,7 +457,7 @@ fun AuthScreen(
                 onClick = onGoogleClick,
                 modifier = Modifier.fillMaxWidth().height(50.dp),
                 shape = RoundedCornerShape(8.dp),
-                border = BorderStroke(1.dp, Color.LightGray)
+                border = BorderStroke(1.dp, uiColors.composerBorder)
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -446,7 +470,7 @@ fun AuthScreen(
                         modifier = Modifier.size(20.dp)
                     )
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text(text = "Continue with Google", fontSize = 14.sp, color = Color.Black)
+                    Text(text = "Continue with Google", fontSize = 14.sp, color = uiColors.textPrimary)
                 }
             }
 
@@ -455,7 +479,7 @@ fun AuthScreen(
             Row {
                 Text(
                     text = if (selectedTab == 0) "Don't have an account? " else "Already have an account? ",
-                    color = Color.Gray
+                    color = uiColors.textMuted
                 )
                 Text(
                     text = if (selectedTab == 0) "Sign Up" else "Log In",

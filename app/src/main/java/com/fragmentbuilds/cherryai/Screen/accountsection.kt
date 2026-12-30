@@ -306,6 +306,7 @@ fun AccountScreen(navcontroller: NavHostController, viewmodel: cherryAiViewModel
 private fun UsageAllowanceSection(wallet: WalletSnapshot, colors: CherryUiColors) {
     val monthlyPercent = wallet.monthlyUsedPercent
     val dailyPercent = wallet.dailyUsedPercent
+    val window12hPercent = wallet.window12hUsedPercent
 
     Text(
         text = "Usage",
@@ -322,6 +323,15 @@ private fun UsageAllowanceSection(wallet: WalletSnapshot, colors: CherryUiColors
             label = "This month",
             percent = monthlyPercent,
             accent = colors.accent,
+            track = colors.divider,
+            labelColor = colors.textSecondary,
+            mutedColor = colors.textMuted,
+            modifier = Modifier.weight(1f)
+        )
+        UsagePercentRing(
+            label = "12 hours",
+            percent = window12hPercent,
+            accent = Color(0xFF3F8CFF),
             track = colors.divider,
             labelColor = colors.textSecondary,
             mutedColor = colors.textMuted,

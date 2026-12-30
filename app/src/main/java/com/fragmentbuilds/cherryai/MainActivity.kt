@@ -21,6 +21,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.lifecycleScope
 import com.fragmentbuilds.cherryai.notifications.AppForegroundHolder
 import com.fragmentbuilds.cherryai.Navigation.navigation
+import com.fragmentbuilds.cherryai.Screen.SplashGate
 import com.fragmentbuilds.cherryai.ui.theme.CherryAITheme
 import com.fragmentbuilds.cherryai.ui.theme.ThemeMode
 import com.fragmentbuilds.cherryai.ui.theme.ThemePreferences
@@ -63,13 +64,15 @@ class MainActivity : ComponentActivity() {
                 mutableStateOf(ThemePreferences.getMode(applicationContext))
             }
             CherryAITheme(themeMode = themeMode) {
-                navigation(
-                    viewmodel,
-                    themeMode = themeMode,
-                    onThemeModeChanged = { themeMode = it },
-                    onGoogleSignIn = { launchGoogleSignIn(viewmodel, GoogleSignInMode.SignIn) },
-                    onLinkGoogle = { launchGoogleSignIn(viewmodel, GoogleSignInMode.LinkToCurrentAccount) },
-                )
+                SplashGate(viewmodel) {
+                    navigation(
+                        viewmodel,
+                        themeMode = themeMode,
+                        onThemeModeChanged = { themeMode = it },
+                        onGoogleSignIn = { launchGoogleSignIn(viewmodel, GoogleSignInMode.SignIn) },
+                        onLinkGoogle = { launchGoogleSignIn(viewmodel, GoogleSignInMode.LinkToCurrentAccount) },
+                    )
+                }
             }
         }
     }
@@ -82,6 +85,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        // Free-tier backend sleeps when idle: wake it as soon as the app is visible
+        // (runs during the splash) so the first message isn't slow.
+        viewmodel.warmUpBackend()
         viewmodel.registerPushIfNeeded(applicationContext)
         val user = FirebaseAuth.getInstance().currentUser ?: return
         if (!user.isEmailVerified && user.providerData.any {

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+
+    <!-- Android 12+ draws its own splash; keep it blank so only the in-app
+         blinking outline logo (SplashScreen.kt) is visible. Colours match the
+         app's light page background. -->
+    <style name="Theme.CherryAI" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#F5F6FA</item>
+        <item name="android:windowSplashScreenBackground">#F5F6FA</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/splash_blank</item>
+        <item name="android:windowSplashScreenAnimationDuration">0</item>
+    </style>
+</resources>

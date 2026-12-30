@@ -74,6 +74,8 @@ import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.ArrowUpward
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.CloudOff
+import androidx.compose.material.icons.outlined.ErrorOutline
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.KeyboardArrowUp
@@ -483,7 +485,8 @@ fun ChatbotScreen(
                         isLoading = viewmodel.loading,
                         isModelDownloaded = viewmodel.isModelDownloaded,
                         isOfflineMode = !viewmodel.OnlineMode,
-                        onSwitchToOffline = { viewmodel.switchToOfflineMode(context) }
+                        onSwitchToOffline = { viewmodel.switchToOfflineMode(context) },
+                        onRetry = { viewmodel.retryFailedMessage(it) }
                     )
                 }
             }
@@ -2166,7 +2169,8 @@ fun MessageList(
     isLoading: Boolean = false,
     isModelDownloaded: Boolean = false,
     isOfflineMode: Boolean = false,
-    onSwitchToOffline: () -> Unit = {}
+    onSwitchToOffline: () -> Unit = {},
+    onRetry: (Int) -> Unit = {}
 ) {
     val ui = cherryUiColors()
 
@@ -2191,12 +2195,16 @@ fun MessageList(
         itemsIndexed(
             items = messageList,
             key = { index, message ->
-                "${index}_${message.Role}_${message.message.hashCode()}"
+                // The message text changes while an assistant response streams.
+                // Keep the row identity stable so Compose updates the existing
+                // bubble instead of removing/re-adding it on every chunk.
+                "${index}_${message.Role}"
             },
             contentType = { _, message -> message.Role }
-        ) { _, message ->
+        ) { index, message ->
             ChatMessageRow(
                 message = message,
+                onRetry = { onRetry(index) },
                 screenWidthDp = screenWidthDp,
                 bubbleTextStyle = bubbleTextStyle,
                 assistantBubbleBorder = assistantBubbleBorder,
@@ -2204,11 +2212,15 @@ fun MessageList(
                 isOfflineMode = isOfflineMode,
                 isModelDownloaded = isModelDownloaded,
                 onSwitchToOffline = onSwitchToOffline,
-                context = context
+                context = context,
+                isStreaming = isLoading && message === messageList.lastOrNull() && message.Role == "Model"
             )
         }
 
-        if (isLoading) {
+        // Once the streamed assistant bubble exists, keep the typing indicator
+        // out of the list so it cannot flash below or over the live response.
+        val lastMessage = messageList.lastOrNull()
+        if (isLoading && (lastMessage?.Role != "Model" || lastMessage.message.isBlank())) {
             item(key = "typing_indicator", contentType = "typing") {
                 Row(
                     modifier = Modifier
@@ -2262,9 +2274,13 @@ private fun ChatMessageRow(
     isOfflineMode: Boolean,
     isModelDownloaded: Boolean,
     onSwitchToOffline: () -> Unit,
-    context: Context
+    context: Context,
+    isStreaming: Boolean = false,
+    onRetry: () -> Unit = {}
 ) {
     val isUser = message.Role == "User"
+    // The reserved, still-empty assistant slot is invisible; the typing indicator covers it.
+    if (!isUser && message.message.isBlank()) return
     val isLimitMessage = message.isLimitExhaustedMessage()
     val textColor = if (isUser) Color.White else ui.textPrimary
     val maxBubbleWidth = (screenWidthDp * if (isUser) 0.82f else 0.96f).dp
@@ -2323,13 +2339,23 @@ private fun ChatMessageRow(
                     )
                 } else {
                     Column(modifier = Modifier.fillMaxWidth()) {
-                        AssistantMarkdownContent(
-                            markdown = displayText,
-                            textColor = textColor,
-                            linkColor = ui.link,
-                            baseStyle = bubbleTextStyle,
-                            codeBackgroundHint = ui.codeBackground
-                        )
+                        if (isStreaming) {
+                            StreamingAssistantMarkdownContent(
+                                markdown = displayText,
+                                textColor = textColor,
+                                linkColor = ui.link,
+                                baseStyle = bubbleTextStyle,
+                                codeBackgroundHint = ui.codeBackground
+                            )
+                        } else {
+                            AssistantMarkdownContent(
+                                markdown = displayText,
+                                textColor = textColor,
+                                linkColor = ui.link,
+                                baseStyle = bubbleTextStyle,
+                                codeBackgroundHint = ui.codeBackground
+                            )
+                        }
                         if (displayText.isNotBlank()) {
                             Row(
                                 modifier = Modifier
@@ -2360,6 +2386,45 @@ private fun ChatMessageRow(
                         }
                     }
                 }
+            }
+        }
+
+        if (isUser && message.error != null) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 4.dp)
+                    .clickable(onClick = onRetry),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.ErrorOutline,
+                    contentDescription = null,
+                    tint = Color(0xFFE53935),
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = message.error,
+                    color = Color(0xFFE53935),
+                    fontSize = 12.sp,
+                    lineHeight = 16.sp,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Icon(
+                    imageVector = Icons.Outlined.Refresh,
+                    contentDescription = "Retry",
+                    tint = Color(0xFFE53935),
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(
+                    text = " Retry",
+                    color = Color(0xFFE53935),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
             }
         }
 

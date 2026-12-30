@@ -214,7 +214,23 @@ class cherryAiViewModel : ViewModel(){
     companion object {
         private const val BACKEND_BASE = "https://veltrix-backend-nmvy.onrender.com"
         private const val TAG = "ChatHistorySync"
-        private const val GENERIC_CHAT_ERROR = "Something went wrong."
+        private const val GENERIC_CHAT_ERROR = "The AI service is temporarily unavailable. Please try again in a moment."
+        private const val CHAT_WAKE_ERROR =
+            "The AI service is still starting up. Please wait a moment and try again."
+        private const val CHAT_RATE_LIMIT_ERROR =
+            "Too many requests reached the AI service. Please wait a moment and try again."
+        private const val CHAT_EDGE_CHALLENGE_ERROR =
+            "The AI service is blocked by its security gateway. Please try again later or contact support."
+        // Render free instances can take over a minute to wake. Keep the first
+        // message alive long enough for the service to become reachable.
+        private const val WAKE_MAX_ATTEMPTS = 20
+        private const val WAKE_RETRY_DELAY_MS = 5_000L
+        /** Compose publish cadence for streamed text (~16 fps), independent of token rate. */
+        private const val STREAM_UI_FRAME_MS = 40L
+        /** Minimum characters revealed per frame (~100 chars/s); grows with the backlog. */
+        private const val STREAM_MIN_CHARS_PER_FRAME = 4
+        /** Each frame reveals at least 1/N of the backlog so the typing never lags far behind. */
+        private const val STREAM_CATCHUP_DIVISOR = 10
         /** Qwen task bundle: input + output must stay below this (MediaPipe maxTokens). */
         private const val OFFLINE_MODEL_MAX_TOKENS = 512
         private const val OFFLINE_RESERVED_OUTPUT_TOKENS = 128
@@ -456,6 +472,65 @@ class cherryAiViewModel : ViewModel(){
         pendingChatDialogMessage = message
     }
 
+    /**
+     * True when the failure came from Render's platform (sleeping / starting free-tier
+     * instance, proxy errors) rather than from our API. Our own API always answers with a
+     * JSON body carrying `detail`; the platform answers with an empty or HTML body.
+     */
+    private fun isPlatformWakeFailure(
+        code: Int,
+        body: String?,
+        connection: java.net.HttpURLConnection,
+    ): Boolean {
+        val routing = connection.getHeaderField("x-render-routing").orEmpty()
+        if (routing.contains("hibernate", ignoreCase = true) ||
+            routing.contains("no-server", ignoreCase = true) ||
+            routing.contains("wake", ignoreCase = true)
+        ) return true
+        // 429 is a real rate-limit response in its own right; retrying it as a
+        // Render wake-up can amplify the limit and hide the actionable error.
+        if (code != 502 && code != 503 && code != 504) return false
+        val json = runCatching { org.json.JSONObject(body ?: "") }.getOrNull()
+        return json == null || !json.has("detail")
+    }
+
+    /** Wake the free-tier backend in the background so the first message isn't slow. */
+    fun warmUpBackend() {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                // The backend exposes its health response at `/` (not `/health`).
+                val c = java.net.URL("$BACKEND_BASE/").openConnection() as java.net.HttpURLConnection
+                c.connectTimeout = 60_000
+                c.readTimeout = 60_000
+                c.requestMethod = "GET"
+                c.responseCode
+                c.disconnect()
+            }
+        }
+    }
+
+    private fun showOfflineDialog() {
+        showChatDialog(
+            message = "Check your Wi‑Fi or mobile data and try again. " +
+                "You can also switch to the offline model to keep chatting.",
+            title = "You're offline"
+        )
+    }
+
+    /** True when the failure is a connectivity problem (no network, DNS, timeout, TLS drop). */
+    private fun isNetworkFailure(e: Throwable): Boolean {
+        var t: Throwable? = e
+        var depth = 0
+        while (t != null && depth < 8) {
+            if (t is java.io.IOException ||
+                t is com.google.firebase.FirebaseNetworkException
+            ) return true
+            t = t.cause
+            depth++
+        }
+        return false
+    }
+
     private fun showOfflineDownloadFailedDialog() {
         showChatDialog(
             message = "Could not download the offline model. Check your connection and try again on Wi‑Fi.",
@@ -578,22 +653,34 @@ class cherryAiViewModel : ViewModel(){
             return formatCreditLimitReachedMessage(unlockAt)
         }
         return when (code) {
+            429 -> {
+                // A valid API 429 has already been handled above as a credit limit.
+                // A platform 429 has no usable API detail and should not look like a
+                // mysterious generic failure to the user.
+                parsed ?: CHAT_RATE_LIMIT_ERROR
+            }
             402, 403 -> {
                 parsed ?: "Allowance exhausted or model not on your plan. Upgrade to continue."
             }
-            429 -> {
-                parsed ?: "Rate or daily limit reached. Try again later or use the offline model."
-            }
             503 -> {
-                parsed ?: "This model isn't available. Choose another model."
+                parsed ?: GENERIC_CHAT_ERROR
             }
             in 500..599 -> GENERIC_CHAT_ERROR
             else -> parsed ?: GENERIC_CHAT_ERROR
         }
     }
 
-    private fun parseChatErrorResponse(connection: java.net.HttpURLConnection): String? {
-        return parseChatErrorFromBody(readHttpErrorBody(connection))
+    private fun isEdgeChallenge(
+        code: Int,
+        body: String?,
+        connection: java.net.HttpURLConnection,
+    ): Boolean {
+        if (code != 429) return false
+        if (connection.getHeaderField("cf-mitigated")?.equals("challenge", ignoreCase = true) == true) {
+            return true
+        }
+        val lower = body.orEmpty().lowercase()
+        return lower.contains("just a moment") || lower.contains("challenges.cloudflare.com")
     }
 
     fun String.escapeJson(): String = this
@@ -1191,6 +1278,11 @@ class cherryAiViewModel : ViewModel(){
         runCatching { activeChatConnection?.disconnect() }
         activeChatConnection = null
         loading = false
+        // A cancelled request must not leave its empty assistant placeholder behind.
+        // Safe to remove by position: nothing newer exists until the next send.
+        messagelist.lastOrNull()?.let {
+            if (it.Role == "Model" && it.message.isBlank()) messagelist.removeAt(messagelist.lastIndex)
+        }
     }
 
     fun sendQueuedMessageNow() {
@@ -1207,7 +1299,14 @@ class cherryAiViewModel : ViewModel(){
     }
 
     fun sendmessage(question: String) {
+        if (question.trim().isBlank()) return
+        removeFailedMessagesBeforeNewSend()
         sendOnlineChat(question.trim(), appendUserMessage = true)
+    }
+
+    /** A new message supersedes failed attempts; failed rows are only kept for Retry until then. */
+    private fun removeFailedMessagesBeforeNewSend() {
+        messagelist.removeAll { it.Role == "User" && it.error != null }
     }
 
     private fun sendOnlineChat(question: String, appendUserMessage: Boolean) {
@@ -1221,22 +1320,72 @@ class cherryAiViewModel : ViewModel(){
         chatJob = viewModelScope.launch {
             val generationId = ++chatGenerationId
             loading = true
+            val userIndex = if (appendUserMessage) messagelist.size
+            else messagelist.indexOfLast { it.Role == "User" }
+            pendingChatDialogMessage = null
             try {
                 performOnlineChat(question, generationId, appendUserMessage)
+                if (generationId == chatGenerationId) markSendFailedIfUnanswered(userIndex)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                android.util.Log.w("CherryChat", "online chat failed", e)
+                if (messagelist.lastOrNull()?.Role == "Model" &&
+                    messagelist.lastOrNull()?.message.isNullOrBlank()
+                ) {
+                    messagelist.removeAt(messagelist.lastIndex)
+                }
                 if (generationId == chatGenerationId) {
-                    showChatDialog(GENERIC_CHAT_ERROR)
+                    val ctx = historyAppContext
+                    val hasNet = ctx == null ||
+                        com.fragmentbuilds.cherryai.voice.NetworkReachability.hasInternet(ctx)
+                    if (isNetworkFailure(e) && !hasNet) {
+                        showOfflineDialog()
+                    } else if (isNetworkFailure(e)) {
+                        showChatDialog(GENERIC_CHAT_ERROR)
+                    } else {
+                        showChatDialog(GENERIC_CHAT_ERROR)
+                    }
+                    markSendFailedIfUnanswered(userIndex)
                     historyAppContext?.let { persistCurrentSession(it) }
                 }
             } finally {
                 if (generationId == chatGenerationId) {
                     loading = false
                 }
+                ServerWakeState.waking = false
                 chatJob = null
             }
         }
+    }
+
+    /**
+     * If the user message at [userIndex] got no real answer, drop the empty assistant
+     * placeholder and flag the user message with a visible, retryable error.
+     */
+    private fun markSendFailedIfUnanswered(userIndex: Int) {
+        val user = messagelist.getOrNull(userIndex) ?: return
+        if (user.Role != "User") return
+        val next = messagelist.getOrNull(userIndex + 1)
+        if (next != null && next.Role == "Model" && next.message.isNotBlank()) return
+        while (messagelist.size > userIndex + 1 &&
+            messagelist[userIndex + 1].Role == "Model" &&
+            messagelist[userIndex + 1].message.isBlank()
+        ) {
+            messagelist.removeAt(userIndex + 1)
+        }
+        messagelist[userIndex] = user.copy(error = pendingChatDialogMessage ?: GENERIC_CHAT_ERROR)
+    }
+
+    /** Resend a message that failed (limit, network, server...). Replaces the failed row. */
+    fun retryFailedMessage(index: Int) {
+        if (loading || !OnlineMode) return
+        val failed = messagelist.getOrNull(index) ?: return
+        if (failed.Role != "User" || failed.error == null) return
+        val question = failed.message
+        clearChatDialog()
+        messagelist.removeAt(index)
+        sendOnlineChat(question, appendUserMessage = true)
     }
 
     private suspend fun performOnlineChat(
@@ -1246,6 +1395,17 @@ class cherryAiViewModel : ViewModel(){
     ) {
         if (appendUserMessage) {
             messagelist.add(Response(question, "User"))
+        }
+        // Reserve a distinct assistant row for this request. Streaming must
+        // update this row, never search for and overwrite an older answer.
+        val streamingMessageIndex = messagelist.size
+        messagelist.add(Response("", "Model"))
+
+        // Fail fast with a clear message instead of waiting on a doomed request.
+        val ctx = historyAppContext
+        if (ctx != null && !com.fragmentbuilds.cherryai.voice.NetworkReachability.hasInternet(ctx)) {
+            showOfflineDialog()
+            return
         }
 
         val idToken = auth.currentUser?.getIdToken(false)?.await()?.token
@@ -1260,10 +1420,12 @@ class cherryAiViewModel : ViewModel(){
             return
         }
 
+        var streamedDisplayed = false
         val reply = withContext(Dispatchers.IO) {
             val prior = messagelist.dropLast(1)
             val tail = unsummarizedTail(prior, summarizedUntilMessage)
             val history = tail
+                .filter { it.error == null }
                 .map {
                     val role = if (it.Role == "User") "user" else "model"
                     """{"role":"$role","content":"${it.message.escapeJson()}"}"""
@@ -1299,22 +1461,154 @@ class cherryAiViewModel : ViewModel(){
                 }
                 """.trimIndent()
 
-            val url = java.net.URL("$BACKEND_BASE/chat")
+            var attempt = 0
+            while (true) {
+            attempt++
+            var retryAfterWake = false
+            val url = java.net.URL("$BACKEND_BASE/chat/stream")
             val connection = url.openConnection() as java.net.HttpURLConnection
             activeChatConnection = connection
-            try {
+            val attemptResult: String? = try {
                 connection.requestMethod = "POST"
                 connection.setRequestProperty("Content-Type", "application/json")
+                // A gzip layer anywhere on the path would hold tokens back until a full
+                // block is ready, defeating streaming.
+                connection.setRequestProperty("Accept-Encoding", "identity")
                 connection.setRequestProperty("Authorization", "Bearer $idToken")
                 connection.setRequestProperty("X-App-State", AppForegroundHolder.appStateHeader())
                 connection.doOutput = true
-                connection.connectTimeout = 20_000
-                connection.readTimeout = 90_000
+                // Render's free tier sleeps when idle; a cold start can take a minute.
+                connection.connectTimeout = 45_000
+                connection.readTimeout = 120_000
                 connection.outputStream.write(requestBody.toByteArray())
 
                 val responseCode = connection.responseCode
                 when (responseCode) {
                     200 -> {
+                        val contentType = connection.getHeaderField("Content-Type").orEmpty()
+                        if (contentType.contains("text/event-stream", ignoreCase = true)) {
+                            // True upstream deltas land in a buffer on this IO thread; a
+                            // single ticker publishes it to Compose at a fixed cadence, so
+                            // UI work is bounded regardless of token rate.
+                            val buffer = StringBuilder()
+                            var streamFailed = false
+                            var streamCompleted = false
+                            var deltaCount = 0
+                            val streamStartMs = android.os.SystemClock.elapsedRealtime()
+                            kotlinx.coroutines.coroutineScope {
+                                val readerDone = java.util.concurrent.atomic.AtomicBoolean(false)
+                                // Paced reveal: network chunks can arrive in big bursts (or the
+                                // whole reply at once through a buffering hop), so the UI types
+                                // the buffered text out word by word, faster as the backlog
+                                // grows, instead of showing whatever happened to arrive.
+                                val ticker = launch(Dispatchers.Main) {
+                                    var shown = 0
+                                    while (generationId == chatGenerationId) {
+                                        delay(STREAM_UI_FRAME_MS)
+                                        val snapshot = synchronized(buffer) {
+                                            val len = buffer.length
+                                            if (len <= shown) {
+                                                null
+                                            } else {
+                                                var target = minOf(
+                                                    len,
+                                                    shown + maxOf(STREAM_MIN_CHARS_PER_FRAME, (len - shown) / STREAM_CATCHUP_DIVISOR)
+                                                )
+                                                // Finish the current word so text never appears mid-word.
+                                                while (target < len && !buffer[target - 1].isWhitespace()) target++
+                                                buffer.substring(0, target)
+                                            }
+                                        }
+                                        if (snapshot == null) {
+                                            if (readerDone.get()) {
+                                                val drained = synchronized(buffer) { buffer.length <= shown }
+                                                if (drained) break
+                                            }
+                                            continue
+                                        }
+                                        if (streamingMessageIndex < messagelist.size) {
+                                            messagelist[streamingMessageIndex] = Response(snapshot, "Model")
+                                            streamedDisplayed = true
+                                        }
+                                        shown = snapshot.length
+                                    }
+                                }
+                                try {
+                                    connection.inputStream.bufferedReader().useLines { lines ->
+                                        for (line in lines) {
+                                            if (!line.startsWith("data:")) continue
+                                            val data = line.removePrefix("data:").trim()
+                                            if (data == "[DONE]") break
+                                            val event = runCatching { org.json.JSONObject(data) }
+                                                .getOrNull() ?: continue
+                                            when (event.optString("type")) {
+                                                "delta" -> {
+                                                    deltaCount++
+                                                    if (deltaCount == 1) {
+                                                        android.util.Log.d(
+                                                            "CherryChat",
+                                                            "stream first delta after " +
+                                                                "${android.os.SystemClock.elapsedRealtime() - streamStartMs} ms"
+                                                        )
+                                                    }
+                                                    synchronized(buffer) {
+                                                        buffer.append(event.optString("text"))
+                                                    }
+                                                }
+                                                "complete" -> {
+                                                    streamCompleted = true
+                                                    applyWalletFromChatJson(
+                                                        event.optJSONObject("response")?.toString().orEmpty()
+                                                    )
+                                                }
+                                                "error" -> {
+                                                    streamFailed = true
+                                                    ingestChatErrorPayload(data)
+                                                    showChatDialog(
+                                                        event.optString("detail").ifBlank { GENERIC_CHAT_ERROR }
+                                                    )
+                                                    break
+                                                }
+                                            }
+                                        }
+                                    }
+                                    // Let the ticker finish typing out what is buffered;
+                                    // coroutineScope waits for it before returning.
+                                    readerDone.set(true)
+                                } catch (t: Throwable) {
+                                    ticker.cancel()
+                                    throw t
+                                }
+                            }
+                            android.util.Log.d(
+                                "CherryChat",
+                                "stream done: $deltaCount deltas in " +
+                                    "${android.os.SystemClock.elapsedRealtime() - streamStartMs} ms"
+                            )
+                            val finalText = synchronized(buffer) { buffer.toString() }
+                            // Publish the complete text exactly once; the UI then switches
+                            // from the streaming layout to the normal Markdown renderer.
+                            withContext(Dispatchers.Main) {
+                                if (generationId == chatGenerationId &&
+                                    streamingMessageIndex < messagelist.size &&
+                                    finalText.isNotEmpty()
+                                ) {
+                                    messagelist[streamingMessageIndex] = Response(finalText, "Model")
+                                    streamedDisplayed = true
+                                }
+                            }
+                            refreshOnlineAccount()
+                            ServerWakeState.waking = false
+                            if (finalText.isBlank()) {
+                                if (!streamFailed) showChatDialog(GENERIC_CHAT_ERROR)
+                                null
+                            } else {
+                                if (!streamFailed && !streamCompleted) {
+                                    android.util.Log.w("CherryChat", "stream ended without complete event")
+                                }
+                                finalText
+                            }
+                        } else {
                         val response = connection.inputStream.bufferedReader().readText()
                         applyWalletFromChatJson(response)
                         refreshOnlineAccount()
@@ -1330,15 +1624,45 @@ class cherryAiViewModel : ViewModel(){
                                     "Choose another model?"
                             )
                         }
+                        ServerWakeState.waking = false
                         obj.getString("reply")
+                        }
                     }
                     else -> {
                         val errorBody = readHttpErrorBody(connection)
-                        ingestChatErrorPayload(errorBody.orEmpty())
-                        val message = userFacingChatHttpError(responseCode, errorBody)
-                        showChatDialog(message)
+                        val wakeFailure = isPlatformWakeFailure(responseCode, errorBody, connection)
+                        android.util.Log.w(
+                            "CherryChat",
+                            "chat HTTP $responseCode attempt=$attempt wake=$wakeFailure " +
+                                "model=$selectedModelId " +
+                                "retryAfter=${connection.getHeaderField("Retry-After")} " +
+                                "server=${connection.getHeaderField("Server")} " +
+                                "body=${errorBody?.take(400)}"
+                        )
+                        if (wakeFailure && attempt < WAKE_MAX_ATTEMPTS) {
+                            retryAfterWake = true
+                        } else if (wakeFailure) {
+                            showChatDialog(CHAT_WAKE_ERROR)
+                        } else if (isEdgeChallenge(responseCode, errorBody, connection)) {
+                            showChatDialog(CHAT_EDGE_CHALLENGE_ERROR)
+                        } else {
+                            ingestChatErrorPayload(errorBody.orEmpty())
+                            showChatDialog(userFacingChatHttpError(responseCode, errorBody))
+                        }
                         null
                     }
+                }
+            } catch (e: java.io.IOException) {
+                // Only retry failures that happened before the server could have processed
+                // the request (cannot connect / DNS), so a message is never sent twice.
+                val beforeServer = e is java.net.ConnectException ||
+                    e is java.net.UnknownHostException ||
+                    e.message?.contains("connect", ignoreCase = true) == true
+                if (beforeServer && attempt < WAKE_MAX_ATTEMPTS) {
+                    retryAfterWake = true
+                    null
+                } else {
+                    throw e
                 }
             } finally {
                 if (activeChatConnection === connection) {
@@ -1346,17 +1670,34 @@ class cherryAiViewModel : ViewModel(){
                 }
                 connection.disconnect()
             }
+            if (!retryAfterWake) {
+                ServerWakeState.waking = false
+                return@withContext attemptResult
+            }
+            ServerWakeState.waking = true
+            delay(WAKE_RETRY_DELAY_MS)
+            }
+            @Suppress("UNREACHABLE_CODE")
+            null
         }
 
         if (coroutineContext[Job]?.isActive != true || generationId != chatGenerationId) return
 
         if (reply != null) {
-            messagelist.add(Response(reply, "Model"))
+            if (!streamedDisplayed && streamingMessageIndex < messagelist.size) {
+                messagelist[streamingMessageIndex] = Response(reply, "Model")
+            }
             messagesSinceSummary =
                 (messagelist.size - summarizedUntilMessage).coerceAtLeast(0)
             maybeCompactContext()
             historyAppContext?.let { persistCurrentSession(it) }
         } else {
+            if (streamingMessageIndex < messagelist.size &&
+                messagelist[streamingMessageIndex].Role == "Model" &&
+                messagelist[streamingMessageIndex].message.isBlank()
+            ) {
+                messagelist.removeAt(streamingMessageIndex)
+            }
             refreshOnlineAccount()
             historyAppContext?.let { persistCurrentSession(it) }
         }
@@ -2338,6 +2679,8 @@ class cherryAiViewModel : ViewModel(){
             return
         }
 
+        removeFailedMessagesBeforeNewSend()
+
         chatJob = viewModelScope.launch {
             val generationId = ++chatGenerationId
             loading = true
@@ -2431,3 +2774,9 @@ data class UserProfile(
     val summarizedChatCount: Int = 0,
     val isDeleted: Boolean = false
 )
+
+
+/** True while a chat request is retrying because the free-tier server is starting up. */
+object ServerWakeState {
+    var waking by androidx.compose.runtime.mutableStateOf(false)
+}

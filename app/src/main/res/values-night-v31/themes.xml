@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+
+    <!-- Dark device theme: same blank system splash, dark background. -->
+    <style name="Theme.CherryAI" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#0B0B0E</item>
+        <item name="android:windowSplashScreenBackground">#0B0B0E</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/splash_blank</item>
+        <item name="android:windowSplashScreenAnimationDuration">0</item>
+    </style>
+</resources>

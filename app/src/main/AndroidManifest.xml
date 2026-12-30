@@ -7,7 +7,7 @@
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
     <application
-        android:name=".CherryAiApplication"
+        android:name="com.fragmentbuilds.cherryai.CherryAiApplication"
         android:usesCleartextTraffic="true"
         android:allowBackup="true"
         android:dataExtractionRules="@xml/data_extraction_rules"
@@ -19,7 +19,7 @@
         android:theme="@style/Theme.CherryAI">
 
         <activity
-            android:name=".MainActivity"
+            android:name="com.fragmentbuilds.cherryai.MainActivity"
             android:exported="true"
             android:label="@string/app_name"
             android:theme="@style/Theme.CherryAI"
@@ -32,7 +32,7 @@
         </activity>
 
         <service
-            android:name=".notifications.CherryAiMessagingService"
+            android:name="com.fragmentbuilds.cherryai.notifications.CherryAiMessagingService"
             android:exported="false">
             <intent-filter>
                 <action android:name="com.google.firebase.MESSAGING_EVENT" />
