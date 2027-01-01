@@ -1,6 +1,5 @@
 package com.fragmentbuilds.cherryai.Screen
 
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -38,6 +37,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -46,14 +46,10 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -304,121 +300,51 @@ fun AccountScreen(navcontroller: NavHostController, viewmodel: cherryAiViewModel
 
 @Composable
 private fun UsageAllowanceSection(wallet: WalletSnapshot, colors: CherryUiColors) {
-    val monthlyPercent = wallet.monthlyUsedPercent
-    val dailyPercent = wallet.dailyUsedPercent
-    val window12hPercent = wallet.window12hUsedPercent
-
     Text(
         text = "Usage",
         fontWeight = FontWeight.SemiBold,
         fontSize = 14.sp,
         color = colors.textSecondary
     )
-    Spacer(modifier = Modifier.height(12.dp))
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceEvenly
-    ) {
-        UsagePercentRing(
-            label = "This month",
-            percent = monthlyPercent,
-            accent = colors.accent,
-            track = colors.divider,
-            labelColor = colors.textSecondary,
-            mutedColor = colors.textMuted,
-            modifier = Modifier.weight(1f)
-        )
-        UsagePercentRing(
-            label = "12 hours",
-            percent = window12hPercent,
-            accent = Color(0xFF3F8CFF),
-            track = colors.divider,
-            labelColor = colors.textSecondary,
-            mutedColor = colors.textMuted,
-            modifier = Modifier.weight(1f)
-        )
-        UsagePercentRing(
-            label = "Today",
-            percent = dailyPercent,
-            accent = Color(0xFF00A651),
-            track = colors.divider,
-            labelColor = colors.textSecondary,
-            mutedColor = colors.textMuted,
-            modifier = Modifier.weight(1f)
-        )
+    Spacer(Modifier.height(14.dp))
+    Column(verticalArrangement = Arrangement.spacedBy(18.dp)) {
+        UsageBar("This month", wallet.monthlyUsedPercent, colors)
+        UsageBar("12 hours", wallet.window12hUsedPercent, colors)
+        UsageBar("Today", wallet.dailyUsedPercent, colors)
     }
 }
 
 @Composable
-private fun UsagePercentRing(
-    label: String,
-    percent: Int,
-    accent: Color,
-    track: Color,
-    labelColor: Color,
-    mutedColor: Color,
-    modifier: Modifier = Modifier
-) {
-    Column(
-        modifier = modifier,
-        horizontalAlignment = Alignment.CenterHorizontally
-    ) {
-        Box(
-            modifier = Modifier.size(88.dp),
-            contentAlignment = Alignment.Center
+private fun UsageBar(label: String, usedPercent: Int, colors: CherryUiColors) {
+    val remaining = 100 - usedPercent.coerceIn(0, 100)
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                val strokeWidth = 9.dp.toPx()
-                val stroke = Stroke(width = strokeWidth, cap = StrokeCap.Round)
-                val diameter = size.minDimension - strokeWidth
-                val topLeft = Offset(
-                    (size.width - diameter) / 2f,
-                    (size.height - diameter) / 2f
-                )
-                val arcSize = Size(diameter, diameter)
-                drawArc(
-                    color = track,
-                    startAngle = -90f,
-                    sweepAngle = 360f,
-                    useCenter = false,
-                    topLeft = topLeft,
-                    size = arcSize,
-                    style = stroke
-                )
-                drawArc(
-                    color = accent,
-                    startAngle = -90f,
-                    sweepAngle = 360f * (percent / 100f),
-                    useCenter = false,
-                    topLeft = topLeft,
-                    size = arcSize,
-                    style = stroke
-                )
-            }
             Text(
-                text = "$percent% used",
-                fontWeight = FontWeight.Bold,
+                text = label,
+                modifier = Modifier.weight(1f),
                 fontSize = 14.sp,
-                color = labelColor,
-                textAlign = TextAlign.Center,
-                lineHeight = 16.sp,
+                color = colors.textPrimary
+            )
+            Text(
+                text = "$remaining% remaining",
+                fontSize = 14.sp,
+                color = colors.textSecondary
             )
         }
-        Spacer(modifier = Modifier.height(6.dp))
-        Text(
-            text = label,
-            fontSize = 13.sp,
-            fontWeight = FontWeight.Medium,
-            color = mutedColor
+        LinearProgressIndicator(
+            progress = { remaining / 100f },
+            modifier = Modifier.fillMaxWidth().height(5.dp),
+            color = colors.accent,
+            trackColor = colors.divider,
+            strokeCap = StrokeCap.Round,
+            gapSize = 0.dp,
+            drawStopIndicator = {}
         )
     }
-}
-
-private fun usagePercent(used: Long, limit: Long): Int {
-    if (limit <= 0L) return 0
-    return ((used.toDouble() / limit.toDouble()) * 100.0)
-        .toInt()
-        .coerceIn(0, 100)
 }
 
 @Composable

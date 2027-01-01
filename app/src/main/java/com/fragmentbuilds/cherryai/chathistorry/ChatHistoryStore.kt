@@ -2,6 +2,10 @@ package com.fragmentbuilds.cherryai.chathistorry
 
 import android.content.Context
 import com.fragmentbuilds.cherryai.Response
+import com.fragmentbuilds.cherryai.ImageJob
+import android.util.AtomicFile
+import com.fragmentbuilds.cherryai.ChatAttachment
+import com.fragmentbuilds.cherryai.MediaLibrary
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.tasks.await
@@ -49,32 +53,74 @@ object ChatHistoryStore {
     private fun fileFor(context: Context, uid: String): File =
         File(context.filesDir, "chat_history_$uid.json")
 
+    @Synchronized
     fun loadLocal(context: Context, uid: String): List<ChatSession> {
         val file = fileFor(context, uid)
         if (!file.exists()) return emptyList()
         return try {
-            parseSessions(JSONArray(file.readText()))
+            parseSessions(JSONArray(AtomicFile(file).readFully().decodeToString()))
         } catch (_: Exception) {
             emptyList()
         }
     }
 
+    @Synchronized
     fun saveLocal(context: Context, uid: String, sessions: List<ChatSession>) {
-        val top = sessions
-            .sortedByDescending { it.updatedAt }
-            .take(MAX_LOCAL_SESSIONS)
+        val top = retainedSessions(sessions)
         val array = JSONArray()
         top.forEach { array.put(sessionToJson(it)) }
-        fileFor(context, uid).writeText(array.toString())
+        val file = AtomicFile(fileFor(context, uid))
+        val output = file.startWrite()
+        try {
+            output.write(array.toString().toByteArray())
+            file.finishWrite(output)
+        } catch (error: Exception) {
+            file.failWrite(output)
+            throw error
+        }
     }
 
+    @Synchronized
     fun upsertLocal(context: Context, uid: String, session: ChatSession): List<ChatSession> {
+        MediaLibrary.record(context, uid, session.messages)
         val existing = loadLocal(context, uid).toMutableList()
         val index = existing.indexOfFirst { it.id == session.id }
-        if (index >= 0) existing[index] = session else existing.add(session)
-        val trimmed = existing.sortedByDescending { it.updatedAt }.take(MAX_LOCAL_SESSIONS)
+        if (index >= 0) existing[index] = keepImageResults(existing[index], session)
+        else existing.add(session)
+        val trimmed = retainedSessions(existing)
         saveLocal(context, uid, trimmed)
         return trimmed
+    }
+
+    @Synchronized
+    fun updateImage(context: Context, uid: String, sessionId: String, result: Response): ChatSession? {
+        val current = findLocal(context, uid, sessionId) ?: return null
+        val messages = current.messages.toMutableList()
+        val index = messages.indexOfFirst { it.imageJob?.requestId == result.imageJob?.requestId }
+        if (index < 0) return null
+        messages[index] = result
+        val updated = current.copy(messages = messages, lastMessage = messages.last().message,
+            updatedAt = System.currentTimeMillis())
+        upsertLocal(context, uid, updated)
+        return updated
+    }
+
+    /** Chat stays usable while an image is made, so a save can carry an older copy of its message. */
+    internal fun keepImageResults(saved: ChatSession, incoming: ChatSession): ChatSession {
+        val results = saved.messages
+            .filter { it.imageJob != null && (it.attachments.isNotEmpty() || !it.imageJob.pending) }
+            .associateBy { it.imageJob!!.requestId }
+        return incoming.copy(messages = incoming.messages.map { message ->
+            val stale = message.imageJob?.pending == true && message.attachments.isEmpty()
+            if (stale) results[message.imageJob!!.requestId] ?: message else message
+        })
+    }
+
+    private fun retainedSessions(sessions: List<ChatSession>): List<ChatSession> {
+        val sorted = sessions.sortedByDescending { it.updatedAt }
+        return sorted.filterIndexed { index, session ->
+            index < MAX_LOCAL_SESSIONS || session.messages.any { it.imageJob?.pending == true }
+        }
     }
 
     fun findLocal(context: Context, uid: String, sessionId: String): ChatSession? =
@@ -93,6 +139,13 @@ object ChatHistoryStore {
             bytes += message.message.toByteArray(Charsets.UTF_8).size
             bytes += message.Role.toByteArray(Charsets.UTF_8).size
             bytes += 48
+            if (message.imageJob != null) bytes += 256
+            message.attachments.forEach { attachment ->
+                bytes += 96
+                listOf(attachment.id, attachment.type, attachment.name, attachment.mimeType).forEach {
+                    bytes += it.toByteArray(Charsets.UTF_8).size
+                }
+            }
         }
         return bytes
     }
@@ -108,7 +161,16 @@ object ChatHistoryStore {
         "compactedSummary" to session.compactedSummary,
         "summarizedUntilMessage" to session.summarizedUntilMessage,
         "messagesSinceSummary" to session.messagesSinceSummary,
-        "messages" to session.messages.map { mapOf("message" to it.message, "Role" to it.Role) }
+        "messages" to session.messages.map { message -> buildMap<String, Any> {
+            put("message", message.message)
+            put("Role", message.Role)
+            put("attachments", message.attachments.map { mapOf("id" to it.id, "type" to it.type, "name" to it.name, "mime_type" to it.mimeType, "size" to it.size) })
+            // Enough to report the image later. The prompt and inputs stay on the phone.
+            message.imageJob?.let { job ->
+                put("imageJob", mapOf("id" to job.requestId, "action" to job.action,
+                    "model" to job.model, "aspect" to job.aspectRatio))
+            }
+        } }
     )
 
     fun sessionFromMap(data: Map<String, Any?>): ChatSession {
@@ -117,7 +179,18 @@ object ChatHistoryStore {
             val map = item as? Map<*, *> ?: return@mapNotNull null
             Response(
                 message = map["message"]?.toString() ?: "",
-                Role = map["Role"]?.toString() ?: "Model"
+                Role = map["Role"]?.toString() ?: "Model",
+                imageJob = (map["imageJob"] as? Map<*, *>)?.let { job ->
+                    job["id"]?.toString()?.let { id ->
+                        ImageJob(id, job["action"]?.toString() ?: "generate", "",
+                            job["model"]?.toString().orEmpty(), job["aspect"]?.toString() ?: "1:1",
+                            emptyList(), pending = false)
+                    }
+                },
+                attachments = (map["attachments"] as? List<*>)?.mapNotNull attachment@{ raw ->
+                    val item = raw as? Map<*, *> ?: return@attachment null
+                    ChatAttachment(item["id"]?.toString() ?: return@attachment null, item["type"]?.toString() ?: "image", item["name"]?.toString() ?: "attachment", item["mime_type"]?.toString() ?: "application/octet-stream", (item["size"] as? Number)?.toLong() ?: 0L)
+                } ?: emptyList()
             )
         }
         val updatedAt = (data["updatedAt"] as? Number)?.toLong() ?: 0L
@@ -150,13 +223,45 @@ object ChatHistoryStore {
         )
     }
 
-    private fun sessionToJson(session: ChatSession): JSONObject {
+    private fun List<ChatAttachment>.toJson() = JSONArray().also { array ->
+        forEach { file ->
+            array.put(JSONObject().put("id", file.id).put("type", file.type).put("name", file.name)
+                .put("mime_type", file.mimeType).put("size", file.size))
+        }
+    }
+
+    private fun JSONArray?.files(): List<ChatAttachment> {
+        if (this == null) return emptyList()
+        return (0 until length()).mapNotNull { index ->
+            val file = optJSONObject(index) ?: return@mapNotNull null
+            ChatAttachment(file.optString("id"), file.optString("type", "image"),
+                file.optString("name", "attachment"), file.optString("mime_type", "application/octet-stream"),
+                file.optLong("size"))
+        }
+    }
+
+    // The retry payload and prompt are device-local. Firestore receives only result metadata.
+    internal fun ImageJob.toJson() = JSONObject()
+        .put("id", requestId).put("action", action).put("prompt", prompt)
+        .put("model", model).put("aspect", aspectRatio).put("inputs", inputs.toJson())
+        .put("pending", pending).put("startedAt", startedAt)
+
+    internal fun JSONObject.toImageJob() = ImageJob(
+        getString("id"), getString("action"), getString("prompt"), getString("model"),
+        getString("aspect"), optJSONArray("inputs").files(), optBoolean("pending"),
+        optLong("startedAt", System.currentTimeMillis())
+    )
+
+    internal fun sessionToJson(session: ChatSession): JSONObject {
         val messages = JSONArray()
         session.messages.forEach { msg ->
             messages.put(
                 JSONObject()
                     .put("message", msg.message)
                     .put("Role", msg.Role)
+                    .put("error", msg.error)
+                    .put("imageJob", msg.imageJob?.toJson())
+                    .put("attachments", msg.attachments.toJson())
             )
         }
         return JSONObject()
@@ -173,7 +278,7 @@ object ChatHistoryStore {
             .put("messages", messages)
     }
 
-    private fun parseSessions(array: JSONArray): List<ChatSession> {
+    internal fun parseSessions(array: JSONArray): List<ChatSession> {
         val result = mutableListOf<ChatSession>()
         for (i in 0 until array.length()) {
             val obj = array.getJSONObject(i)
@@ -184,7 +289,10 @@ object ChatHistoryStore {
                 messages.add(
                     Response(
                         message = m.optString("message"),
-                        Role = m.optString("Role", "Model")
+                        Role = m.optString("Role", "Model"),
+                        error = if (m.isNull("error")) null else m.optString("error"),
+                        imageJob = m.optJSONObject("imageJob")?.toImageJob(),
+                        attachments = m.optJSONArray("attachments").files()
                     )
                 )
             }

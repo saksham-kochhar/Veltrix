@@ -24,6 +24,7 @@ import androidx.navigation.compose.rememberNavController
 import com.fragmentbuilds.cherryai.Screen.AccountScreen
 import com.fragmentbuilds.cherryai.Screen.AuthScreen
 import com.fragmentbuilds.cherryai.Screen.ChatbotScreen
+import com.fragmentbuilds.cherryai.Screen.MediaScreen
 import com.fragmentbuilds.cherryai.Screen.PlanSelectionScreen
 import com.fragmentbuilds.cherryai.Screen.ProfileInformationScreen
 import com.fragmentbuilds.cherryai.Screen.VerificationScreen
@@ -133,6 +134,9 @@ fun navigation(
                 viewmodel = viewModel,
                 navController = navController,
             )
+        }
+        composable(Routes.media) {
+            MediaScreen(viewModel, onBack = { navController.popBackStack() })
         }
         composable(Routes.verification) {
             VerificationScreen(viewModel = viewModel, navController)

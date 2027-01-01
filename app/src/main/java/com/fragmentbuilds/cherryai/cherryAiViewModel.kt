@@ -35,6 +35,7 @@ import com.fragmentbuilds.cherryai.chathistorry.clampWords
 import com.fragmentbuilds.cherryai.chathistorry.compactionChunk
 import com.fragmentbuilds.cherryai.chathistorry.conversationText
 import com.fragmentbuilds.cherryai.chathistorry.countUserMessages
+import com.fragmentbuilds.cherryai.chathistorry.priorTurns
 import com.fragmentbuilds.cherryai.chathistorry.firstUserMessage
 import com.fragmentbuilds.cherryai.chathistorry.heuristicTitle
 import com.fragmentbuilds.cherryai.chathistorry.messagesUpToNthUser
@@ -43,14 +44,14 @@ import com.fragmentbuilds.cherryai.chathistorry.sanitizeSummary
 import com.fragmentbuilds.cherryai.chathistorry.sanitizeTitle
 import com.fragmentbuilds.cherryai.chathistorry.shouldCompact
 import com.fragmentbuilds.cherryai.chathistorry.toSummary
-import com.fragmentbuilds.cherryai.chathistorry.unsummarizedTail
 import com.fragmentbuilds.cherryai.security.DeviceSession
 import com.fragmentbuilds.cherryai.security.LinkedAuthProvider
 import com.fragmentbuilds.cherryai.security.LoginEvent
 import com.fragmentbuilds.cherryai.security.SecurityEvent
 import com.fragmentbuilds.cherryai.security.SecurityRepository
 import com.fragmentbuilds.cherryai.notifications.AppForegroundHolder
-import com.fragmentbuilds.cherryai.notifications.LocalNotificationHelper
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import com.fragmentbuilds.cherryai.notifications.NotificationPrefsCache
 import com.fragmentbuilds.cherryai.notifications.NotificationPreferencesRepository
 import com.fragmentbuilds.cherryai.notifications.PushTokenRegistrar
@@ -68,12 +69,14 @@ import com.google.mediapipe.tasks.genai.llminference.LlmInference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import androidx.work.WorkManager
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
+
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
@@ -150,6 +153,8 @@ class cherryAiViewModel : ViewModel(){
     /** Next message to send once the user taps Send now while a reply is in flight. */
     var queuedMessage by mutableStateOf<String?>(null)
         private set
+    var queuedAttachments: List<ChatAttachment> by mutableStateOf(emptyList())
+        private set
 
     /** User message to resend after picking a replacement model from the unavailable dialog. */
     private var pendingRetryQuestionAfterModelPick: String? = null
@@ -170,8 +175,8 @@ class cherryAiViewModel : ViewModel(){
         instruction = Instruction.forMode(mode)
     }
 
-    var isDownloading by mutableStateOf(false)
-    var downloadProgress by mutableStateOf(0f)
+    val modelDownload = ModelDownloads.state
+    private var modelObserver: Job? = null
     var isModelDownloaded by mutableStateOf(false)
         private set
 
@@ -212,7 +217,7 @@ class cherryAiViewModel : ViewModel(){
         private set
 
     companion object {
-        private const val BACKEND_BASE = "https://veltrix-backend-nmvy.onrender.com"
+        internal const val BACKEND_BASE = "https://veltrix-backend-nmvy.onrender.com"
         private const val TAG = "ChatHistorySync"
         private const val GENERIC_CHAT_ERROR = "The AI service is temporarily unavailable. Please try again in a moment."
         private const val CHAT_WAKE_ERROR =
@@ -226,11 +231,11 @@ class cherryAiViewModel : ViewModel(){
         private const val WAKE_MAX_ATTEMPTS = 20
         private const val WAKE_RETRY_DELAY_MS = 5_000L
         /** Compose publish cadence for streamed text (~16 fps), independent of token rate. */
-        private const val STREAM_UI_FRAME_MS = 40L
-        /** Minimum characters revealed per frame (~100 chars/s); grows with the backlog. */
-        private const val STREAM_MIN_CHARS_PER_FRAME = 4
+        private const val STREAM_UI_FRAME_MS = 24L
+        /** Minimum characters revealed per frame (~80 chars/s); grows with the backlog. */
+        private const val STREAM_MIN_CHARS_PER_FRAME = 2
         /** Each frame reveals at least 1/N of the backlog so the typing never lags far behind. */
-        private const val STREAM_CATCHUP_DIVISOR = 10
+        private const val STREAM_CATCHUP_DIVISOR = 14
         /** Qwen task bundle: input + output must stay below this (MediaPipe maxTokens). */
         private const val OFFLINE_MODEL_MAX_TOKENS = 512
         private const val OFFLINE_RESERVED_OUTPUT_TOKENS = 128
@@ -463,7 +468,8 @@ class cherryAiViewModel : ViewModel(){
         val question = pendingRetryQuestionAfterModelPick
         pendingRetryQuestionAfterModelPick = null
         if (!question.isNullOrBlank()) {
-            sendOnlineChat(question, appendUserMessage = false)
+            val attachments = messagelist.lastOrNull { it.Role == "User" }?.attachments.orEmpty()
+            sendOnlineChat(question, appendUserMessage = false, attachments = attachments)
         }
     }
 
@@ -531,12 +537,6 @@ class cherryAiViewModel : ViewModel(){
         return false
     }
 
-    private fun showOfflineDownloadFailedDialog() {
-        showChatDialog(
-            message = "Could not download the offline model. Check your connection and try again on Wi‑Fi.",
-            title = "Download failed"
-        )
-    }
 
     private fun ingestChatErrorPayload(raw: String) {
         applyWalletFromChatJson(raw)
@@ -690,17 +690,108 @@ class cherryAiViewModel : ViewModel(){
         .replace("\r", "\\r")
         .replace("\t", "\\t")
 
+    internal val imageClient by lazy { ImageJobClient(auth, BACKEND_BASE) }
+    private val imageTasks = androidx.compose.runtime.mutableStateMapOf<String, Job>()
+
+    internal fun isGeneratingImage(requestId: String) = requestId in imageTasks
+
+    internal val mediaAccountId: String? get() = auth.currentUser?.uid
+
+    internal fun imageReactions() = auth.currentUser?.uid?.let { uid ->
+        historyAppContext?.getSharedPreferences("image_reactions_$uid", Context.MODE_PRIVATE)
+    }
+
+    private fun generateImage(job: ImageJob) {
+        val context = historyAppContext ?: return
+        val uid = auth.currentUser?.uid ?: return
+        if (loading || !OnlineMode) return
+        val progress = Response("Preparing image…", "Model", imageJob = job)
+        messagelist.add(progress)
+        val session = ChatSession(
+            id = currentSessionId, createdAt = sessionCreatedAt,
+            updatedAt = System.currentTimeMillis(), messages = messagelist.toList(),
+            lastMessage = progress.message, title = "Image generation",
+            compactedSummary = compactedSummary, summarizedUntilMessage = summarizedUntilMessage,
+            messagesSinceSummary = messagesSinceSummary
+        )
+        runImage(context, uid, session, job, submit = true)
+    }
+
+    fun resumeImages() {
+        val context = historyAppContext ?: return
+        val uid = auth.currentUser?.uid ?: return
+        viewModelScope.launch {
+            val sessions = withContext(Dispatchers.IO) { ChatHistoryStore.loadLocal(context, uid) }
+            sessions.forEach { session ->
+                session.messages.mapNotNull { it.imageJob }.filter { it.pending }.forEach { job ->
+                    runImage(context, uid, session, job, submit = false)
+                }
+            }
+        }
+    }
+
+    private fun runImage(context: Context, uid: String, session: ChatSession, job: ImageJob, submit: Boolean) {
+        if (job.requestId in imageTasks || auth.currentUser?.uid != uid) return
+        imageTasks[job.requestId] = viewModelScope.launch {
+            try {
+                if (submit) {
+                    val saved = withContext(Dispatchers.IO) {
+                        val existing = ChatHistoryStore.findLocal(context, uid, session.id)
+                        val updated = session.copy(title = existing?.title ?: session.title)
+                        ChatHistoryStore.upsertLocal(context, uid, updated)
+                        updated
+                    }
+                    upsertSummary(saved.toSummary(true))
+                }
+                val manager = WorkManager.getInstance(context)
+                ImageDownloadWorker.schedule(context, uid, session.id, job.requestId, submit)
+                val name = ImageDownloadWorker.name(uid, job.requestId)
+                manager.getWorkInfosForUniqueWorkFlow(name).first { jobs ->
+                    val info = jobs.firstOrNull() ?: return@first false
+                    if (auth.currentUser?.uid != uid) return@first true
+                    val updated = withContext(Dispatchers.IO) {
+                        ChatHistoryStore.findLocal(context, uid, session.id)
+                    } ?: return@first true
+                    val result = updated.messages.firstOrNull { it.imageJob?.requestId == job.requestId }
+                    val index = messagelist.indexOfFirst { it.imageJob?.requestId == job.requestId }
+                    if (currentSessionId == session.id && index >= 0 && result != null) {
+                        messagelist[index] = result
+                    }
+                    upsertSummary(updated.toSummary(true))
+                    if (info.state.isFinished || result?.attachments?.isNotEmpty() == true) {
+                        refreshOnlineAccount()
+                    }
+                    info.state.isFinished
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                showChatDialog("Couldn't save the image job. Reopen the chat to check its status.")
+            } finally {
+                imageTasks.remove(job.requestId)
+            }
+        }
+    }
+
     fun initChatHistory(context: Context) {
         historyAppContext = context.applicationContext
         val uid = auth.currentUser?.uid ?: return
         if (chatHistoryInitialized) return
         chatHistoryInitialized = true
+        restoreQueue(uid)
         viewModelScope.launch {
             val appContext = context.applicationContext
             val local = withContext(Dispatchers.IO) {
-                ChatHistoryStore.loadLocal(appContext, uid)
+                ChatHistoryStore.loadLocal(appContext, uid).also { sessions ->
+                    sessions.forEach { MediaLibrary.record(appContext, uid, it.messages) }
+                }
             }
             mergeSummaries(local.map { it.toSummary(cachedLocally = true) })
+            val pending = local.firstOrNull { session ->
+                session.messages.any { it.imageJob?.pending == true || (it.error != null && it.attachments.isNotEmpty()) }
+            }
+            if (pending != null && messagelist.isEmpty() && queuedMessage == null) applySession(pending)
+            resumeImages()
 
             try {
                 val snapshot = withContext(Dispatchers.IO) {
@@ -710,14 +801,18 @@ class cherryAiViewModel : ViewModel(){
                         .await()
                 }
                 val localIds = local.map { it.id }.toSet()
-                val remote = snapshot.documents.map { doc ->
-                    val data = (doc.data ?: emptyMap()).toMutableMap()
-                    data["id"] = doc.id
-                    ChatHistoryStore.summaryFromMap(
-                        data,
-                        cachedLocally = localIds.contains(doc.id)
-                    )
+                val remote = withContext(Dispatchers.IO) {
+                    snapshot.documents.map { doc ->
+                        val data = (doc.data ?: emptyMap()).toMutableMap()
+                        data["id"] = doc.id
+                        if (auth.currentUser?.uid == uid) {
+                            val messages = ChatHistoryStore.sessionFromMap(data).messages
+                            MediaLibrary.record(appContext, uid, messages)
+                        }
+                        ChatHistoryStore.summaryFromMap(data, cachedLocally = localIds.contains(doc.id))
+                    }
                 }
+                if (auth.currentUser?.uid != uid) return@launch
                 mergeSummaries(remote)
             } catch (e: Exception) {
                 Log.w(TAG, "Failed to load chat list from Firestore", e)
@@ -1228,6 +1323,10 @@ class cherryAiViewModel : ViewModel(){
     }
 
     private fun clearChatHistoryState() {
+        imageTasks.values.toList().forEach { it.cancel() }
+        imageTasks.clear()
+        queuedMessage = null
+        queuedAttachments = emptyList()
         messagelist.clear()
         sessionSummaries.clear()
         currentSessionId = UUID.randomUUID().toString()
@@ -1260,14 +1359,44 @@ class cherryAiViewModel : ViewModel(){
         return summary.cachedLocally
     }
 
-    fun queueMessage(text: String) {
+    fun queueMessage(text: String, attachments: List<ChatAttachment> = emptyList()) {
         val trimmed = text.trim()
         if (trimmed.isBlank()) return
         queuedMessage = trimmed
+        queuedAttachments = attachments
+        saveQueue()
     }
 
     fun clearQueuedMessage() {
         queuedMessage = null
+        queuedAttachments = emptyList()
+        saveQueue()
+    }
+
+    private fun queuePreferences() = historyAppContext?.getSharedPreferences("chat_queue", Context.MODE_PRIVATE)
+
+    private fun saveQueue() {
+        val uid = auth.currentUser?.uid ?: return
+        val prefs = queuePreferences() ?: return
+        val text = queuedMessage
+        if (text == null) {
+            prefs.edit().remove(uid).apply()
+        } else {
+            val session = ChatSession(id = currentSessionId, messages = listOf(
+                Response(text, "User", attachments = queuedAttachments)
+            ))
+            prefs.edit().putString(uid, ChatHistoryStore.sessionToJson(session).toString()).apply()
+        }
+    }
+
+    private fun restoreQueue(uid: String) {
+        val saved = queuePreferences()?.getString(uid, null) ?: return
+        val session = runCatching { ChatHistoryStore.parseSessions(org.json.JSONArray().put(JSONObject(saved))).single() }
+            .getOrNull() ?: return
+        val message = session.messages.singleOrNull() ?: return
+        if (messagelist.isEmpty()) currentSessionId = session.id
+        queuedMessage = message.message
+        queuedAttachments = message.attachments
     }
 
     fun stopCurrentChat() {
@@ -1281,7 +1410,14 @@ class cherryAiViewModel : ViewModel(){
         // A cancelled request must not leave its empty assistant placeholder behind.
         // Safe to remove by position: nothing newer exists until the next send.
         messagelist.lastOrNull()?.let {
-            if (it.Role == "Model" && it.message.isBlank()) messagelist.removeAt(messagelist.lastIndex)
+            val user = messagelist.getOrNull(messagelist.lastIndex - 1)
+            if (it.Role == "Model" && (it.message.isBlank() || !user?.attachments.isNullOrEmpty())) {
+                messagelist.removeAt(messagelist.lastIndex)
+                if (user != null && user.attachments.isNotEmpty()) {
+                    messagelist[messagelist.lastIndex] = user.copy(error = "Sending stopped. Retry to send again.")
+                    historyAppContext?.let { context -> persistCurrentSession(context) }
+                }
+            }
         }
     }
 
@@ -1289,31 +1425,58 @@ class cherryAiViewModel : ViewModel(){
         val text = queuedMessage?.trim().orEmpty()
         if (text.isBlank()) return
         if (!OnlineMode && !isModelDownloaded) return
-        queuedMessage = null
+        val attachments = queuedAttachments
+        if (!OnlineMode && attachments.isNotEmpty()) {
+            showChatDialog("Switch to online chat to send attachments.")
+            return
+        }
+        clearQueuedMessage()
         stopCurrentChat()
         if (OnlineMode) {
-            sendmessage(text)
+            sendmessage(text, attachments)
         } else {
             sendMessageOffline(text)
         }
     }
 
-    fun sendmessage(question: String) {
-        if (question.trim().isBlank()) return
+    fun sendmessage(question: String, attachments: List<ChatAttachment> = emptyList()) {
+        val text = question.trim()
+        if (text.isBlank()) return
         removeFailedMessagesBeforeNewSend()
-        sendOnlineChat(question.trim(), appendUserMessage = true)
+        val action = imageRequestAction(text, attachments)
+        if (action == null) {
+            sendOnlineChat(text, appendUserMessage = true, attachments = attachments)
+            return
+        }
+        if (loading) {
+            queueMessage(text, attachments)
+            return
+        }
+        if (text.length > 4000) {
+            showChatDialog("Image descriptions must be 4,000 characters or less.")
+            return
+        }
+        val job = ImageJob(
+            requestId = UUID.randomUUID().toString(),
+            action = action,
+            prompt = if (action == "remove_background") "" else text,
+            model = "",
+            aspectRatio = "1:1",
+            inputs = attachments
+        )
+        generateImage(job)
     }
 
     /** A new message supersedes failed attempts; failed rows are only kept for Retry until then. */
     private fun removeFailedMessagesBeforeNewSend() {
-        messagelist.removeAll { it.Role == "User" && it.error != null }
+        messagelist.removeAll { it.Role == "User" && it.error != null && it.attachments.isEmpty() }
     }
 
-    private fun sendOnlineChat(question: String, appendUserMessage: Boolean) {
+    private fun sendOnlineChat(question: String, appendUserMessage: Boolean, attachments: List<ChatAttachment> = emptyList()) {
         if (question.isBlank()) return
         if (loading) {
             if (appendUserMessage) {
-                queueMessage(question)
+                queueMessage(question, attachments)
             }
             return
         }
@@ -1324,8 +1487,13 @@ class cherryAiViewModel : ViewModel(){
             else messagelist.indexOfLast { it.Role == "User" }
             pendingChatDialogMessage = null
             try {
-                performOnlineChat(question, generationId, appendUserMessage)
-                if (generationId == chatGenerationId) markSendFailedIfUnanswered(userIndex)
+                performOnlineChat(question, generationId, appendUserMessage, attachments)
+                if (generationId == chatGenerationId) {
+                    markSendFailedIfUnanswered(userIndex)
+                    if (messagelist.getOrNull(userIndex)?.error != null) {
+                        historyAppContext?.let { persistCurrentSession(it) }
+                    }
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -1339,7 +1507,9 @@ class cherryAiViewModel : ViewModel(){
                     val ctx = historyAppContext
                     val hasNet = ctx == null ||
                         com.fragmentbuilds.cherryai.voice.NetworkReachability.hasInternet(ctx)
-                    if (isNetworkFailure(e) && !hasNet) {
+                    if (e is IllegalStateException && e.message?.endsWith("is not on this device") == true) {
+                        showChatDialog(e.message.orEmpty())
+                    } else if (isNetworkFailure(e) && !hasNet) {
                         showOfflineDialog()
                     } else if (isNetworkFailure(e)) {
                         showChatDialog(GENERIC_CHAT_ERROR)
@@ -1385,16 +1555,17 @@ class cherryAiViewModel : ViewModel(){
         val question = failed.message
         clearChatDialog()
         messagelist.removeAt(index)
-        sendOnlineChat(question, appendUserMessage = true)
+        sendOnlineChat(question, appendUserMessage = true, attachments = failed.attachments)
     }
 
     private suspend fun performOnlineChat(
         question: String,
         generationId: Int,
         appendUserMessage: Boolean = true,
+        attachments: List<ChatAttachment> = emptyList(),
     ) {
         if (appendUserMessage) {
-            messagelist.add(Response(question, "User"))
+            messagelist.add(Response(question, "User", attachments = attachments))
         }
         // Reserve a distinct assistant row for this request. Streaming must
         // update this row, never search for and overwrite an older answer.
@@ -1403,6 +1574,22 @@ class cherryAiViewModel : ViewModel(){
 
         // Fail fast with a clear message instead of waiting on a doomed request.
         val ctx = historyAppContext
+        if (ctx != null && attachments.isNotEmpty()) {
+            val uid = auth.currentUser?.uid
+            if (uid != null) {
+                val draft = captureSessionPersistDraft() ?: return
+                val pending = draft.messages.dropLast(1).toMutableList()
+                pending[pending.lastIndex] = pending.last().copy(error = "Sending interrupted. Retry to send again.")
+                withContext(Dispatchers.IO) {
+                    val existing = ChatHistoryStore.findLocal(ctx, uid, draft.sessionId)
+                    val session = (existing ?: ChatSession(id = draft.sessionId, title = "New chat",
+                        createdAt = draft.sessionCreatedAt)).copy(
+                        messages = pending, lastMessage = question, updatedAt = System.currentTimeMillis()
+                    )
+                    ChatHistoryStore.upsertLocal(ctx, uid, session)
+                }
+            }
+        }
         if (ctx != null && !com.fragmentbuilds.cherryai.voice.NetworkReachability.hasInternet(ctx)) {
             showOfflineDialog()
             return
@@ -1411,26 +1598,31 @@ class cherryAiViewModel : ViewModel(){
         val idToken = auth.currentUser?.getIdToken(false)?.await()?.token
         if (idToken == null) {
             _authstate.value = Authstate.Unauthenticated
-            messagelist.add(
-                Response(
-                    "Your session expired. Please sign in again to use online chat.",
-                    "Model"
-                )
-            )
+            showChatDialog("Your session expired. Please sign in again to use online chat.")
             return
         }
 
+        val requestModelId = if (attachments.any { it.type == "image" } &&
+            !AiModels.supportsImageInput(selectedModelId, onlineModelImageInputSupport)
+        ) {
+            AiModels.DEFAULT_ONLINE_ID
+        } else {
+            selectedModelId
+        }
         var streamedDisplayed = false
         val reply = withContext(Dispatchers.IO) {
-            val prior = messagelist.dropLast(1)
-            val tail = unsummarizedTail(prior, summarizedUntilMessage)
-            val history = tail
-                .filter { it.error == null }
-                .map {
-                    val role = if (it.Role == "User") "user" else "model"
-                    """{"role":"$role","content":"${it.message.escapeJson()}"}"""
-                }
-                .joinToString(",")
+            val prior = priorTurns(messagelist)
+            val tail = attachmentHistory(prior, summarizedUntilMessage, attachments) {
+                ctx != null && ChatAttachmentStore.exists(ctx, it)
+            }
+            val history = tail.joinToString(",") {
+                val role = if (it.Role == "User") "user" else "model"
+                val files = if (it.attachments.isEmpty()) "" else
+                    ",\"attachments\":${attachmentPayloadJson(ctx, it.attachments)}"
+                """{"role":"$role","content":${JSONObject.quote(it.message)}$files}"""
+            }
+            val currentFiles = if (attachments.isEmpty()) "" else
+                "\"attachments\":${attachmentPayloadJson(ctx, attachments)},"
 
             val isFirstUserMessageInSession = countUserMessages(prior) == 0
             val profileJson = if (isFirstUserMessageInSession) {
@@ -1452,10 +1644,11 @@ class cherryAiViewModel : ViewModel(){
             val requestBody = """
                 {
                 "message": "${question.escapeJson()}",
+                $currentFiles
                 "history": [$history],
-                "instruction": "${Instruction.forChat(chatMode, selectedModelId).escapeJson()}",
+                "instruction": "${Instruction.forChat(chatMode, requestModelId).escapeJson()}",
                 "chat_mode": "${chatMode.displayName.escapeJson()}",
-                "model": "${selectedModelId.escapeJson()}",
+                "model": "${requestModelId.escapeJson()}",
                 "profile_summary": $profileJson,
                 "compacted_summary": $compactedJson
                 }
@@ -1480,7 +1673,9 @@ class cherryAiViewModel : ViewModel(){
                 // Render's free tier sleeps when idle; a cold start can take a minute.
                 connection.connectTimeout = 45_000
                 connection.readTimeout = 120_000
-                connection.outputStream.write(requestBody.toByteArray())
+                val payload = requestBody.toByteArray()
+                connection.setFixedLengthStreamingMode(payload.size)
+                connection.outputStream.use { it.write(payload) }
 
                 val responseCode = connection.responseCode
                 when (responseCode) {
@@ -1585,13 +1780,23 @@ class cherryAiViewModel : ViewModel(){
                                 "stream done: $deltaCount deltas in " +
                                     "${android.os.SystemClock.elapsedRealtime() - streamStartMs} ms"
                             )
+                            if (streamFailed || !streamCompleted) {
+                                if (!streamFailed) showChatDialog(GENERIC_CHAT_ERROR)
+                                withContext(Dispatchers.Main) {
+                                    if (generationId == chatGenerationId && streamingMessageIndex < messagelist.size) {
+                                        messagelist.removeAt(streamingMessageIndex)
+                                    }
+                                }
+                                return@withContext null
+                            }
                             val finalText = synchronized(buffer) { buffer.toString() }
                             // Publish the complete text exactly once; the UI then switches
                             // from the streaming layout to the normal Markdown renderer.
                             withContext(Dispatchers.Main) {
                                 if (generationId == chatGenerationId &&
                                     streamingMessageIndex < messagelist.size &&
-                                    finalText.isNotEmpty()
+                                    finalText.isNotEmpty() &&
+                                    messagelist[streamingMessageIndex].message != finalText
                                 ) {
                                     messagelist[streamingMessageIndex] = Response(finalText, "Model")
                                     streamedDisplayed = true
@@ -1603,9 +1808,6 @@ class cherryAiViewModel : ViewModel(){
                                 if (!streamFailed) showChatDialog(GENERIC_CHAT_ERROR)
                                 null
                             } else {
-                                if (!streamFailed && !streamCompleted) {
-                                    android.util.Log.w("CherryChat", "stream ended without complete event")
-                                }
                                 finalText
                             }
                         } else {
@@ -1615,12 +1817,12 @@ class cherryAiViewModel : ViewModel(){
                         val obj = org.json.JSONObject(response)
                         val modelUsed = obj.optString("model_used", obj.optString("model", ""))
                         if (modelUsed.isNotBlank() &&
-                            !AiModels.isAutoSelection(selectedModelId) &&
-                            !AiModels.sameProvider(selectedModelId, modelUsed)
+                            !AiModels.isAutoSelection(requestModelId) &&
+                            !AiModels.sameProvider(requestModelId, modelUsed)
                         ) {
                             showChatDialog(
                                 "The provider answered as ${AiModels.displayName(modelUsed)} " +
-                                    "instead of your selected ${AiModels.displayName(selectedModelId)} model. " +
+                                    "instead of your selected ${AiModels.displayName(requestModelId)} model. " +
                                     "Choose another model?"
                             )
                         }
@@ -1634,7 +1836,7 @@ class cherryAiViewModel : ViewModel(){
                         android.util.Log.w(
                             "CherryChat",
                             "chat HTTP $responseCode attempt=$attempt wake=$wakeFailure " +
-                                "model=$selectedModelId " +
+                                "model=$requestModelId " +
                                 "retryAfter=${connection.getHeaderField("Retry-After")} " +
                                 "server=${connection.getHeaderField("Server")} " +
                                 "body=${errorBody?.take(400)}"
@@ -1701,6 +1903,12 @@ class cherryAiViewModel : ViewModel(){
             refreshOnlineAccount()
             historyAppContext?.let { persistCurrentSession(it) }
         }
+    }
+
+    private fun attachmentPayloadJson(context: Context?, attachments: List<ChatAttachment>): String {
+        if (attachments.isEmpty()) return "[]"
+        val appContext = context ?: throw IllegalStateException("Attachment storage is unavailable")
+        return ChatAttachmentStore.payload(appContext, attachments).toString()
     }
 
     //Authentication
@@ -2130,10 +2338,17 @@ class cherryAiViewModel : ViewModel(){
                             "deletedAt" to FieldValue.serverTimestamp()
                         )
                     ).await()
+                val ctx = historyAppContext ?: profileStorageContext
+                imageTasks.values.toList().forEach { it.cancel() }
+                ctx?.let {
+                    WorkManager.getInstance(it).cancelAllWorkByTag("images-$uid")
+                    it.deleteSharedPreferences("image_reactions_$uid")
+                    withContext(Dispatchers.IO) { ChatAttachmentStore.deleteAll(it.applicationContext, uid) }
+                }
+                clearQueuedMessage()
                 auth.signOut()
                 clearChatHistoryState()
                 clearSecurityState()
-                val ctx = historyAppContext ?: profileStorageContext
                 ctx?.let { SessionStore.clearSessionId(it.applicationContext) }
                 _userProfile.value = null
                 _authstate.value = Authstate.Unauthenticated
@@ -2324,6 +2539,11 @@ class cherryAiViewModel : ViewModel(){
         userRef.get().addOnSuccessListener { document ->
             if (document.exists()) {
                 if (document.getBoolean("isDeleted") == true) {
+                    profileStorageContext?.let { ctx ->
+                        WorkManager.getInstance(ctx).cancelAllWorkByTag("images-$uid")
+                        ctx.deleteSharedPreferences("image_reactions_$uid")
+                        viewModelScope.launch(Dispatchers.IO) { ChatAttachmentStore.deleteAll(ctx, uid) }
+                    }
                     val deletedAt = document.getTimestamp("deletedAt")?.toDate()?.time
                     val gracePeriodActive = deletedAt != null &&
                         System.currentTimeMillis() - deletedAt <= 30L * 24 * 60 * 60 * 1000
@@ -2524,91 +2744,60 @@ class cherryAiViewModel : ViewModel(){
     //Offline Model
 
     fun refreshModelStatus(context: Context) {
-        refreshOfflineModelFiles(context)
-        val file = File(context.filesDir, "Qwen2.5-1.5B-Instruct_seq128_q8_ekv4096.task")
-
-        val isValid = file.exists() && file.length() > 1_400_000_000L
-
-        if (file.exists() && !isValid) {
-            file.delete()
-        }
-
-        isModelDownloaded = isValid
-
-        if (isValid && llmInference == null) {
-            loadLocalModel(context)
-        }
-    }
-
-    fun refreshOfflineModelFiles(context: Context) {
-        offlineModelFiles = context.filesDir.listFiles()
-            ?.filter { it.isFile && it.extension.equals("task", ignoreCase = true) && it.length() > 0L }
-            ?.sortedBy { it.name.lowercase() }
-            ?.map { OfflineModelFile(it.name, it.length(), it.absolutePath) }
-            .orEmpty()
-    }
-
-    fun deleteOfflineModel(context: Context, model: OfflineModelFile): Boolean {
-        if (model.name == "Qwen2.5-1.5B-Instruct_seq128_q8_ekv4096.task") {
-            runCatching { llmInference?.close() }
-            llmInference = null
-            isModelDownloaded = false
-        }
-        val deleted = File(model.path).delete()
-        refreshOfflineModelFiles(context)
-        return deleted
-    }
-
-    fun downloadModel(context: Context) {
-        viewModelScope.launch {
-            isDownloading = true
-            withContext(Dispatchers.IO) {
-                val file = File(context.filesDir, "Qwen2.5-1.5B-Instruct_seq128_q8_ekv4096.task")
-                try {
-                    val url = java.net.URL("https://huggingface.co/litert-community/Qwen2.5-1.5B-Instruct/resolve/main/Qwen2.5-1.5B-Instruct_seq128_q8_ekv4096.task")
-                    val connection = url.openConnection() as java.net.HttpURLConnection
-                    val totalSize = connection.contentLength
-                    val input = connection.inputStream
-                    var downloaded = 0L
-                    val buffer = ByteArray(8192)
-                    file.outputStream().use { output ->
-                        var bytes: Int
-                        while (input.read(buffer).also { bytes = it } != -1) {
-                            output.write(buffer, 0, bytes)
-                            downloaded += bytes
-                            downloadProgress = downloaded.toFloat() / totalSize
-                        }
-                    }
-                    withContext(Dispatchers.Main) {
-                        isDownloading = false
-                        isModelDownloaded = true
-                        LocalNotificationHelper.showOfflineDownload(context, success = true)
-                    }
-                    loadLocalModel(context)
-
-                } catch (e: Exception) {
-                    if (file.exists()) file.delete()
-                    Log.w(TAG, "Offline model download failed", e)
-                    withContext(Dispatchers.Main) {
-                        isDownloading = false
-                        downloadProgress = 0f
-                        isModelDownloaded = false
-                        showOfflineDownloadFailedDialog()
-                        LocalNotificationHelper.showOfflineDownload(context, success = false)
-                    }
-                }
+        val app = context.applicationContext
+        ModelDownloads.initialize(app)
+        if (modelObserver?.isActive == true) return
+        modelObserver = viewModelScope.launch {
+            modelDownload.map { it.phase == ModelPhase.Ready }.distinctUntilChanged().collect { ready ->
+                isModelDownloaded = ready
+                refreshOfflineModelFiles(app)
+                if (ready) loadLocalModel(app)
             }
         }
     }
 
+    fun refreshOfflineModelFiles(context: Context) {
+        refreshModelStatus(context)
+        offlineModelFiles = listOf(context.filesDir, ModelDownloads.directory)
+            .flatMap { it.listFiles().orEmpty().toList() }
+            .filter { it.isFile && it.extension.equals("task", ignoreCase = true) && it.length() > 0L }
+            .sortedBy { it.name.lowercase() }
+            .map { OfflineModelFile(it.name, it.length(), it.absolutePath) }
+    }
+
+    fun deleteOfflineModel(context: Context, model: OfflineModelFile) {
+        viewModelScope.launch {
+            val deleted = withContext(Dispatchers.IO) {
+                ModelDownloads.delete(File(model.path)) {
+                    llmInference?.close()
+                    llmInference = null
+                }
+            }
+            if (!deleted) showChatDialog(
+                message = "Wait for the download or verification to finish, then try again.",
+                title = "Could not delete model"
+            )
+            refreshOfflineModelFiles(context)
+        }
+    }
+
+    fun downloadModel(context: Context) {
+        ModelDownloads.control(context, modelDownload.value.active)
+    }
+
+    fun setUnmeteredDownload(context: Context, enabled: Boolean) {
+        ModelDownloads.setUnmetered(context, enabled)
+    }
+
     private var llmInference: LlmInference? = null
     private var offlineEngineContext: Context? = null
-    private val offlineLlmMutex = Mutex()
+    private val offlineLlmMutex = ModelDownloads.engineLock
 
     private class OfflineContextTooLongException : Exception()
 
     private fun createOfflineEngineLocked(appContext: Context) {
-        val modelFile = File(appContext.filesDir, "Qwen2.5-1.5B-Instruct_seq128_q8_ekv4096.task")
+        check(modelDownload.value.phase == ModelPhase.Ready)
+        val modelFile = ModelDownloads.installed
         if (!modelFile.exists()) error("Offline model file missing")
         val options = LlmInference.LlmInferenceOptions.builder()
             .setModelPath(modelFile.absolutePath)
@@ -2642,11 +2831,9 @@ class cherryAiViewModel : ViewModel(){
     fun loadLocalModel(context: Context) {
         val appContext = context.applicationContext
         offlineEngineContext = appContext
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             offlineLlmMutex.withLock {
-                if (llmInference != null) return@launch
-                val modelFile = File(appContext.filesDir, "Qwen2.5-1.5B-Instruct_seq128_q8_ekv4096.task")
-                if (!modelFile.exists()) return@launch
+                if (llmInference != null || modelDownload.value.phase != ModelPhase.Ready) return@launch
                 try {
                     createOfflineEngineLocked(appContext)
                 } catch (t: Throwable) {

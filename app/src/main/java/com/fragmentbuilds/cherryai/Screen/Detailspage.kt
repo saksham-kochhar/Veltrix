@@ -297,7 +297,7 @@ private val planCards = listOf(
         "free", "Free", "₹0", "A simple way to get started",
         "Explore Cherry AI with essential AI access.",
         listOf(
-            "75,000 tokens" to "A monthly allowance for everyday chats.",
+            "Monthly allowance" to "For everyday chats.",
             "Free models" to "Access the free model collection.",
             "Great for getting started" to "Learn, brainstorm and explore."
         ), Color(0xFF3478F6), Color(0xFFF4F8FF)

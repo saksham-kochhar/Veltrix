@@ -5,6 +5,13 @@ import com.fragmentbuilds.cherryai.Response
 fun countUserMessages(messages: List<Response>): Int =
     messages.count { it.Role == "User" }
 
+/**
+ * Turns before the question being sent: everything ahead of the last user message.
+ * The server appends the question itself, so it must not also be in history.
+ */
+fun priorTurns(messages: List<Response>): List<Response> =
+    messages.take(messages.indexOfLast { it.Role == "User" }.coerceAtLeast(0))
+
 fun messagesUpToNthUser(messages: List<Response>, n: Int): List<Response> {
     if (n <= 0) return emptyList()
     var userCount = 0
@@ -20,7 +27,7 @@ fun messagesUpToNthUser(messages: List<Response>, n: Int): List<Response> {
 }
 
 fun firstUserMessage(messages: List<Response>): String =
-    messages.firstOrNull { it.Role == "User" }?.message?.trim().orEmpty()
+    messages.firstOrNull { it.Role == "User" }?.let { messageWithAttachmentNames(it) }.orEmpty()
 
 fun needsInitialTitle(title: String): Boolean =
     title.isBlank() || title.equals("New chat", ignoreCase = true)
@@ -28,8 +35,17 @@ fun needsInitialTitle(title: String): Boolean =
 fun conversationText(messages: List<Response>): String =
     messages.joinToString("\n") { msg ->
         val role = if (msg.Role == "User") "User" else "Assistant"
-        "$role: ${msg.message.trim()}"
+        "$role: ${messageWithAttachmentNames(msg)}"
     }
+
+private fun messageWithAttachmentNames(message: Response): String = buildString {
+    append(message.message.trim())
+    if (message.attachments.isNotEmpty()) {
+        if (isNotEmpty()) append(' ')
+        append("Attachments: ")
+        append(message.attachments.joinToString { it.name })
+    }
+}
 
 fun buildInitialTitlePrompt(firstMessage: String): String =
     "Opening user message:\n$firstMessage"

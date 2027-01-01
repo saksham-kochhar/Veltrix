@@ -220,7 +220,7 @@ fun HelpSupportScreen(navController: NavHostController, viewModel: cherryAiViewM
         AlertDialog(
             onDismissRequest = { if (!deleteInProgress) showDeleteConfirmation = false },
             title = { Text("Delete account?") },
-            text = { Text("Your profile will be hidden and you will be signed out. You have 30 days to recover your account; after that, your profile, chats, tokens, sessions, wallet data, and Firebase account will be permanently deleted.") },
+            text = { Text("Your profile will be hidden and you will be signed out. Attachments stored on this phone will be deleted now and cannot be restored. You have 30 days to recover your account; after that, your profile, chats, tokens, sessions, wallet data, and Firebase account will be permanently deleted.") },
             confirmButton = {
                 TextButton(
                     enabled = !deleteInProgress,

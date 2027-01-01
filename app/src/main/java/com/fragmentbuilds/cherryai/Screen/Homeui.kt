@@ -3,7 +3,19 @@ package com.fragmentbuilds.cherryai.Screen
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.ActivityNotFoundException
+import androidx.core.content.FileProvider
+import java.io.File
+import java.util.UUID
 import android.net.Uri
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.runtime.produceState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import com.fragmentbuilds.cherryai.ChatAttachment
+import com.fragmentbuilds.cherryai.ChatAttachmentStore
+import com.fragmentbuilds.cherryai.imageRequestAction
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -22,6 +34,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -36,6 +49,9 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -69,8 +85,17 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
+import com.fragmentbuilds.cherryai.ModelDownloadState
+import com.fragmentbuilds.cherryai.ModelPhase
+import com.fragmentbuilds.cherryai.OfflineModel
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.CameraAlt
+import androidx.compose.material.icons.outlined.Image
+import androidx.compose.material.icons.outlined.AttachFile
+import androidx.compose.material.icons.outlined.PictureAsPdf
 import androidx.compose.material.icons.outlined.ArrowUpward
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.CloudOff
@@ -115,6 +140,8 @@ import androidx.compose.material3.rememberDrawerState
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.livedata.observeAsState
@@ -178,8 +205,9 @@ fun ChatbotScreen(
     navController: NavHostController,
 ) {
 
-     var question by remember { mutableStateOf("") }
+    var question by rememberSaveable { mutableStateOf("") }
     val voiceViewModel: VoiceInputViewModel = viewModel()
+    val modelDownload by viewmodel.modelDownload.collectAsState()
     val voiceState by voiceViewModel.state.collectAsState()
     val voiceWaveform by voiceViewModel.waveformBands.collectAsState()
     val micPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted -> if (granted) voiceViewModel.start() }
@@ -199,13 +227,36 @@ fun ChatbotScreen(
     val ui = cherryUiColors()
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
+    var attachedMedia by rememberSaveable(
+        viewmodel.currentSessionId,
+        stateSaver = androidx.compose.runtime.saveable.listSaver(
+            save = { files -> files.map { arrayListOf(it.id, it.type, it.name, it.mimeType, it.size) } },
+            restore = { items -> items.map { ChatAttachment(it[0] as String, it[1] as String,
+                it[2] as String, it[3] as String, it[4] as Long) } }
+        )
+    ) { mutableStateOf<List<ChatAttachment>>(emptyList()) }
+    val scope = rememberCoroutineScope()
+    var importing by remember { mutableStateOf(false) }
     fun dismissKeyboard() {
         focusManager.clearFocus(force = true)
         keyboardController?.hide()
     }
     fun submitQuestion() {
-        val text = question.trim()
-        if (text.isBlank()) return
+        val text = question.trim().ifEmpty { if (attachedMedia.isEmpty()) "" else "Review these attachments." }
+        if (importing || (text.isBlank() && attachedMedia.isEmpty())) return
+        if (!viewmodel.OnlineMode && attachedMedia.isNotEmpty()) {
+            Toast.makeText(context, "Switch to online chat to send attachments.", Toast.LENGTH_LONG).show()
+            return
+        }
+        val imageAction = imageRequestAction(text, attachedMedia)
+        if (imageAction != null && text.length > 4000) {
+            Toast.makeText(context, "Image descriptions must be 4,000 characters or less.", Toast.LENGTH_LONG).show()
+            return
+        }
+        if (imageAction != null && !viewmodel.OnlineMode) {
+            Toast.makeText(context, "Switch to online chat to generate images.", Toast.LENGTH_LONG).show()
+            return
+        }
         // Offline inference cannot start until its model has finished downloading.
         // Keep this guard here as well as on the send button for IME/voice submits.
         if (!viewmodel.OnlineMode && !viewmodel.isModelDownloaded) return
@@ -213,28 +264,82 @@ fun ChatbotScreen(
         focusManager.clearFocus()
         viewmodel.initChatHistory(context)
         if (viewmodel.loading) {
-            viewmodel.queueMessage(text)
+            if (viewmodel.queuedMessage != null) {
+                Toast.makeText(context, "Send the queued message first.", Toast.LENGTH_LONG).show()
+                return
+            }
+            viewmodel.queueMessage(text, attachedMedia)
+            attachedMedia = emptyList()
             question = ""
             return
         }
         if (viewmodel.OnlineMode) {
-            viewmodel.sendmessage(text)
+            viewmodel.sendmessage(text, attachedMedia)
         } else {
             viewmodel.sendMessageOffline(text)
         }
+        attachedMedia = emptyList()
         question = ""
     }
-    var attachedMediaUri by remember { mutableStateOf<Uri?>(null) }
-    val mediaPickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.GetContent()
-    ) { uri ->
-        attachedMediaUri = uri
-        if (uri != null) {
-            Toast.makeText(context, "Media attached", Toast.LENGTH_SHORT).show()
+    fun importFile(uri: Uri?, capture: File? = null) {
+        if (uri == null || importing) {
+            capture?.delete()
+            return
+        }
+        if (attachedMedia.size >= ChatAttachmentStore.MAX_FILES) {
+            capture?.delete()
+            Toast.makeText(context, "You can attach up to 4 files", Toast.LENGTH_LONG).show()
+            return
+        }
+        val remaining = ChatAttachmentStore.MAX_TOTAL_BYTES - attachedMedia.sumOf { it.size }
+        val targetSession = viewmodel.currentSessionId
+        importing = true
+        scope.launch {
+            try {
+                val file = withContext(Dispatchers.IO) {
+                    ChatAttachmentStore.import(context, uri, remaining)
+                }
+                if (targetSession == viewmodel.currentSessionId) {
+                    attachedMedia = attachedMedia + file
+                } else {
+                    withContext(Dispatchers.IO) { ChatAttachmentStore.remove(context, file) }
+                }
+            } catch (error: Exception) {
+                Toast.makeText(context, error.message ?: "Couldn't attach file", Toast.LENGTH_LONG).show()
+            } finally {
+                capture?.delete()
+                importing = false
+            }
+        }
+    }
+    val photoPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) {
+        importFile(it)
+    }
+    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) {
+        importFile(it)
+    }
+    var captureUri by rememberSaveable { mutableStateOf<Uri?>(null) }
+    val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { success ->
+        val uri = captureUri ?: return@rememberLauncherForActivityResult
+        captureUri = null
+        val capture = File(context.cacheDir, "camera/${uri.lastPathSegment}")
+        importFile(uri.takeIf { success }, capture)
+    }
+    fun takePhoto() {
+        val directory = File(context.cacheDir, "camera")
+        val capture = File(directory, "${UUID.randomUUID()}.jpg")
+        try {
+            directory.mkdirs()
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.media", capture)
+            captureUri = uri
+            camera.launch(uri)
+        } catch (error: ActivityNotFoundException) {
+            captureUri = null
+            capture.delete()
+            Toast.makeText(context, "No camera app available.", Toast.LENGTH_LONG).show()
         }
     }
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
-    val scope = rememberCoroutineScope()
     val chatListState = rememberLazyListState()
     val imeBottom = WindowInsets.ime.asPaddingValues().calculateBottomPadding()
 
@@ -312,6 +417,13 @@ fun ChatbotScreen(
                     viewmodel.startNewChat(context)
                     scope.launch { drawerState.close() }
                 },
+                onMedia = {
+                    dismissKeyboard()
+                    scope.launch {
+                        drawerState.close()
+                        navController.navigate(Routes.media)
+                    }
+                },
                 onOpenSession = { id ->
                     dismissKeyboard()
                     viewmodel.openSession(context, id)
@@ -375,11 +487,7 @@ fun ChatbotScreen(
             } else {
                 AiModels.offline.id
             }
-            val canAttachMedia = viewmodel.OnlineMode &&
-                AiModels.supportsImageInput(
-                    selectedModelId,
-                    viewmodel.onlineModelImageInputSupport
-                )
+            val canAttachMedia = viewmodel.OnlineMode && !importing
             val offlineAwaitingDownload = !viewmodel.OnlineMode && !viewmodel.isModelDownloaded
 
             Row(
@@ -453,7 +561,7 @@ fun ChatbotScreen(
                     modelAvailability = modelAvailability,
                     freeOnlyMode = freeOnlyMode,
                     offlineModelDownloaded = viewmodel.isModelDownloaded,
-                    isOfflineModelDownloading = viewmodel.isDownloading,
+                    modelDownload = modelDownload,
                     modelPickerOpenNonce = viewmodel.modelPickerOpenNonce,
                     onRefreshCatalog = {
                         viewmodel.refreshOnlineAccount()
@@ -486,7 +594,10 @@ fun ChatbotScreen(
                         isModelDownloaded = viewmodel.isModelDownloaded,
                         isOfflineMode = !viewmodel.OnlineMode,
                         onSwitchToOffline = { viewmodel.switchToOfflineMode(context) },
-                        onRetry = { viewmodel.retryFailedMessage(it) }
+                        onRetry = { viewmodel.retryFailedMessage(it) },
+                        imageCard = { message ->
+                            ImageResultCard(message, viewmodel)
+                        }
                     )
                 }
             }
@@ -516,8 +627,8 @@ fun ChatbotScreen(
                     verticalArrangement = Arrangement.Bottom
                 ) {
                     OfflineDownloadBanner(
-                        isDownloading = viewmodel.isDownloading,
-                        downloadProgress = viewmodel.downloadProgress,
+                        download = modelDownload,
+                        onUnmetered = { viewmodel.setUnmeteredDownload(context, it) },
                         onDownload = { viewmodel.downloadModel(context) },
                         modifier = Modifier
                             .fillMaxWidth()
@@ -565,9 +676,16 @@ fun ChatbotScreen(
                         onSend = { voiceViewModel.finishSend() },
                     )
                 } else {
+                if (attachedMedia.isNotEmpty()) {
+                    DraftAttachments(attachedMedia) { attachment ->
+                        attachedMedia = attachedMedia.filterNot { it.id == attachment.id }
+                        scope.launch(Dispatchers.IO) { ChatAttachmentStore.remove(context, attachment) }
+                    }
+                }
                 BasicTextField(
                     value = question,
                     onValueChange = { question = it },
+                    maxLines = if (attachedMedia.isEmpty()) Int.MAX_VALUE else 4,
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(min = 28.dp)
@@ -613,7 +731,7 @@ fun ChatbotScreen(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(
-                            text = queued,
+                            text = (listOf(queued) + viewmodel.queuedAttachments.map { it.name }).joinToString("\n"),
                             fontSize = 13.sp,
                             color = ui.textPrimary,
                             maxLines = 2,
@@ -622,20 +740,11 @@ fun ChatbotScreen(
                         )
                         TextButton(
                             onClick = { viewmodel.sendQueuedMessageNow() },
-                            enabled = viewmodel.OnlineMode || viewmodel.isModelDownloaded
+                            enabled = viewmodel.OnlineMode || (viewmodel.isModelDownloaded && viewmodel.queuedAttachments.isEmpty())
                         ) {
                             Text("Send now", color = ui.accent, fontSize = 13.sp)
                         }
                     }
-                }
-
-                attachedMediaUri?.let {
-                    Text(
-                        text = "Media attached",
-                        fontSize = 12.sp,
-                        color = ui.iconMuted,
-                        modifier = Modifier.padding(bottom = 10.dp)
-                    )
                 }
 
                 Row(
@@ -709,12 +818,12 @@ fun ChatbotScreen(
                                 .background(
                                     when {
                                         isGenerating -> sendColor
-                                        question.isNotBlank() && canSendMessage -> sendColor
+                                        (question.isNotBlank() || attachedMedia.isNotEmpty()) && canSendMessage && !importing -> sendColor
                                         else -> sendColor.copy(alpha = 0.45f)
                                     }
                                 )
                                 .clickable(
-                                    enabled = isGenerating || (question.isNotBlank() && canSendMessage)
+                                    enabled = isGenerating || ((question.isNotBlank() || attachedMedia.isNotEmpty()) && canSendMessage && !importing)
                                 ) {
                                     if (isGenerating) {
                                         viewmodel.stopCurrentChat()
@@ -761,9 +870,17 @@ fun ChatbotScreen(
                 AttachMediaBottomSheet(
                     sheetState = attachMediaSheetState,
                     onDismiss = { showAttachMediaSheet = false },
-                    onAttachMedia = {
+                    onCamera = {
                         showAttachMediaSheet = false
-                        mediaPickerLauncher.launch("image/*")
+                        takePhoto()
+                    },
+                    onAttachImage = {
+                        showAttachMediaSheet = false
+                        photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                    },
+                    onAttachFile = {
+                        showAttachMediaSheet = false
+                        filePicker.launch(arrayOf("application/pdf", "image/*"))
                     }
                 )
             }
@@ -779,45 +896,42 @@ fun ChatbotScreen(
 fun AttachMediaBottomSheet(
     sheetState: SheetState,
     onDismiss: () -> Unit,
-    onAttachMedia: () -> Unit
+    onCamera: () -> Unit,
+    onAttachImage: () -> Unit,
+    onAttachFile: () -> Unit
 ) {
+    val ui = cherryUiColors()
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = Color.White,
+        containerColor = ui.surface,
+        contentColor = ui.textPrimary,
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 20.dp, vertical = 18.dp)
-        ) {
-            Text(
-                text = "Add media",
-                fontSize = 18.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = Color(0xFF111133)
-            )
-            Spacer(modifier = Modifier.height(14.dp))
-            Button(
-                onClick = onAttachMedia,
-                modifier = Modifier.fillMaxWidth(),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = Color(0xFF5B4DFF),
-                    contentColor = Color.White
-                ),
-                shape = RoundedCornerShape(18.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Outlined.Add,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp)
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text("Attach media")
-            }
-            Spacer(modifier = Modifier.height(20.dp))
+        Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 24.dp)) {
+            AttachmentOption(Icons.Outlined.CameraAlt, "Camera", onCamera)
+            AttachmentOption(Icons.Outlined.Image, "Photos", onAttachImage)
+            AttachmentOption(Icons.Outlined.AttachFile, "Files", onAttachFile)
         }
+    }
+}
+
+@Composable
+private fun AttachmentOption(icon: ImageVector, label: String, onClick: () -> Unit) {
+    val ui = cherryUiColors()
+    Row(
+        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
+            .clickable(onClick = onClick).padding(horizontal = 8.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(16.dp)
+    ) {
+        Box(
+            modifier = Modifier.size(44.dp).background(ui.surfaceMuted, CircleShape),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(icon, contentDescription = null, tint = ui.iconPrimary)
+        }
+        Text(label, fontSize = 17.sp, fontWeight = FontWeight.Medium, color = ui.textPrimary)
     }
 }
 
@@ -963,7 +1077,7 @@ fun HeaderModelSelector(
     modelAvailability: Map<String, Boolean>?,
     freeOnlyMode: Boolean,
     offlineModelDownloaded: Boolean = true,
-    isOfflineModelDownloading: Boolean = false,
+    modelDownload: ModelDownloadState = ModelDownloadState(),
     modelPickerOpenNonce: Int = 0,
     onRefreshCatalog: () -> Unit = {},
     onDownloadOfflineModel: () -> Unit = {},
@@ -1021,7 +1135,7 @@ fun HeaderModelSelector(
             catalogLoaded = providers.isNotEmpty() || modelAccess != null,
             freeOnlyMode = freeOnlyMode,
             offlineModelDownloaded = offlineModelDownloaded,
-            isOfflineModelDownloading = isOfflineModelDownloading,
+            modelDownload = modelDownload,
             onDownloadOfflineModel = onDownloadOfflineModel,
             onDismiss = { showPicker = false },
             onSelect = { modelId ->
@@ -1120,7 +1234,7 @@ fun ModelProviderSheet(
     catalogLoaded: Boolean,
     freeOnlyMode: Boolean,
     offlineModelDownloaded: Boolean = true,
-    isOfflineModelDownloading: Boolean = false,
+    modelDownload: ModelDownloadState = ModelDownloadState(),
     onDownloadOfflineModel: () -> Unit = {},
     onDismiss: () -> Unit,
     onSelect: (String) -> Unit
@@ -1386,7 +1500,7 @@ fun ModelProviderSheet(
                         modelAvailability = modelAvailability,
                         freeOnlyMode = freeOnlyMode,
                         offlineModelDownloaded = offlineModelDownloaded,
-                        isOfflineModelDownloading = isOfflineModelDownloading,
+                        modelDownload = modelDownload,
                         onDownloadOfflineModel = onDownloadOfflineModel,
                         expanded = searchActive || expandedProviderId == provider.id,
                         onToggle = {
@@ -1414,7 +1528,7 @@ fun ProviderAccordion(
     modelAvailability: Map<String, Boolean>?,
     freeOnlyMode: Boolean,
     offlineModelDownloaded: Boolean = true,
-    isOfflineModelDownloading: Boolean = false,
+    modelDownload: ModelDownloadState = ModelDownloadState(),
     onDownloadOfflineModel: () -> Unit = {},
     expanded: Boolean,
     onToggle: () -> Unit,
@@ -1500,7 +1614,7 @@ fun ProviderAccordion(
                         openRouterAvailable = live,
                         freeOnlyMode = freeOnlyMode,
                         offlineModelDownloaded = offlineModelDownloaded,
-                        isOfflineModelDownloading = isOfflineModelDownloading,
+                        modelDownload = modelDownload,
                         onDownloadOfflineModel = onDownloadOfflineModel,
                         onClick = {
                             handleModelSelection(
@@ -1529,7 +1643,7 @@ fun ProviderModelRow(
     freeOnlyMode: Boolean,
     showTierLabel: Boolean = true,
     offlineModelDownloaded: Boolean = true,
-    isOfflineModelDownloading: Boolean = false,
+    modelDownload: ModelDownloadState = ModelDownloadState(),
     onDownloadOfflineModel: () -> Unit = {},
     onClick: () -> Unit
 ) {
@@ -1579,11 +1693,7 @@ fun ProviderModelRow(
             when {
                 isLocal && !offlineModelDownloaded -> {
                     Text(
-                        text = if (isOfflineModelDownloading) {
-                            "Downloading…"
-                        } else {
-                            "Download to chat offline"
-                        },
+                        text = "${modelDownload.status} · ${modelDownload.percent}%",
                         fontSize = 12.sp,
                         color = ui.textMuted
                     )
@@ -1608,12 +1718,16 @@ fun ProviderModelRow(
         if (isLocal && !offlineModelDownloaded) {
             IconButton(
                 onClick = onDownloadOfflineModel,
-                enabled = !isOfflineModelDownloading,
+                enabled = !modelDownload.busy || modelDownload.active,
                 modifier = Modifier.size(40.dp)
             ) {
                 Icon(
-                    imageVector = Icons.Default.Download,
-                    contentDescription = "Download offline model",
+                    imageVector = when (modelDownload.action) {
+                        "Pause" -> Icons.Default.Pause
+                        "Resume" -> Icons.Default.PlayArrow
+                        else -> Icons.Default.Download
+                    },
+                    contentDescription = modelDownload.action,
                     tint = offlineGreen,
                     modifier = Modifier.size(22.dp)
                 )
@@ -2009,8 +2123,8 @@ fun SuggestionCard(
 
 @Composable
 fun OfflineDownloadBanner(
-    isDownloading: Boolean,
-    downloadProgress: Float,
+    download: ModelDownloadState,
+    onUnmetered: (Boolean) -> Unit,
     onDownload: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -2083,83 +2197,61 @@ fun OfflineDownloadBanner(
             HorizontalDivider(Modifier, DividerDefaults.Thickness, ui.divider)
             Spacer(modifier = Modifier.height(20.dp))
 
-            if (isDownloading) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        "Downloading model...",
-                        color = secondaryText,
-                        fontSize = 14.sp
-                    )
-                    Text(
-                        "${(downloadProgress * 100).toInt()}%",
-                        fontWeight = FontWeight.Bold,
-                        color = success,
-                        fontSize = 14.sp
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(10.dp))
-
-                LinearProgressIndicator(
-                    progress = { downloadProgress },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(8.dp)
-                        .clip(RoundedCornerShape(4.dp)),
-                    color = success,
-                    trackColor = progressTrack
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(download.status, modifier = Modifier.weight(1f), color = secondaryText, fontSize = 14.sp)
+                Text("${download.percent}%", fontWeight = FontWeight.Bold, color = success)
+            }
+            Spacer(Modifier.height(10.dp))
+            LinearProgressIndicator(
+                progress = { download.progress },
+                modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp)),
+                color = success,
+                trackColor = progressTrack
+            )
+            Spacer(Modifier.height(8.dp))
+            Text(
+                "${download.bytes / 1_000_000} MB / ${OfflineModel.size / 1_000_000} MB",
+                color = secondaryText,
+                fontSize = 12.sp
+            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Unmetered networks only", modifier = Modifier.weight(1f), color = secondaryText)
+                Switch(
+                    checked = download.unmetered,
+                    enabled = download.phase != ModelPhase.Checking && download.phase != ModelPhase.Verifying,
+                    onCheckedChange = onUnmetered
                 )
-
-                Spacer(modifier = Modifier.height(8.dp))
-
-                Text(
-                    "${(downloadProgress * 1500).toInt()} MB / 1500 MB",
-                    color = secondaryText,
-                    fontSize = 12.sp
-                )
-            } else {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                Icons.Default.Storage,
-                                contentDescription = null,
-                                tint = ui.iconMuted
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                "1.5 GB",
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 22.sp
-                            )
-                        }
-                        Text("Estimated size", color = secondaryText)
-                    }
-
-                    Button(
-                        onClick = onDownload,
-                        shape = RoundedCornerShape(16.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = success
-                        )
-                    ) {
-                        Icon(Icons.Default.Download, contentDescription = null)
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Download (1.5GB)")
-                    }
-                }
+            }
+            Button(
+                onClick = onDownload,
+                enabled = !download.busy || download.active,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = success)
+            ) {
+                Text(download.action)
             }
         }
     }
 }
 
 private suspend fun LazyListState.scrollChatToEnd(messageCount: Int, isLoading: Boolean) {
-    val lastIndex = messageCount - 1 + if (isLoading) 1 else 0
-    if (lastIndex >= 0) scrollToItem(lastIndex)
+    // The typing-indicator row disappears once the reply bubble exists, so clamp
+    // to the real item count instead of trusting messageCount + 1.
+    val lastIndex = minOf(
+        messageCount - 1 + if (isLoading) 1 else 0,
+        layoutInfo.totalItemsCount - 1
+    )
+    if (lastIndex < 0) return
+    // Only jump when the last row isn't already on screen; jumping to its top
+    // after generation ends was a visible "refresh" for tall replies.
+    if (layoutInfo.visibleItemsInfo.lastOrNull()?.index != lastIndex) scrollToItem(lastIndex)
+    // Then pin to the true bottom (clamped by the list).
+    scrollBy(Float.MAX_VALUE / 4f)
 }
 
 @Composable
@@ -2170,7 +2262,8 @@ fun MessageList(
     isModelDownloaded: Boolean = false,
     isOfflineMode: Boolean = false,
     onSwitchToOffline: () -> Unit = {},
-    onRetry: (Int) -> Unit = {}
+    onRetry: (Int) -> Unit = {},
+    imageCard: @Composable (Response) -> Unit = {}
 ) {
     val ui = cherryUiColors()
 
@@ -2178,10 +2271,9 @@ fun MessageList(
         listState.scrollChatToEnd(messageList.size, isLoading)
     }
 
-    val assistantBubbleBorder = ui.assistantBubbleBorder
     val bubbleTextStyle = TextStyle(
-        fontSize = 15.sp,
-        lineHeight = 22.sp,
+        fontSize = 16.sp,
+        lineHeight = 25.sp,
         platformStyle = PlatformTextStyle(includeFontPadding = false)
     )
     val context = LocalContext.current
@@ -2202,19 +2294,25 @@ fun MessageList(
             },
             contentType = { _, message -> message.Role }
         ) { index, message ->
+            val prompt = message.imageJob?.prompt
+            val isImageResult = message.Role == "Model" && (message.imageJob != null || message.attachments.isNotEmpty())
+            if (isImageResult && prompt.isNullOrBlank()) {
+                imageCard(message)
+                return@itemsIndexed
+            }
             ChatMessageRow(
-                message = message,
+                message = if (isImageResult) Response(prompt.orEmpty(), "User") else message,
                 onRetry = { onRetry(index) },
                 screenWidthDp = screenWidthDp,
                 bubbleTextStyle = bubbleTextStyle,
-                assistantBubbleBorder = assistantBubbleBorder,
                 ui = ui,
                 isOfflineMode = isOfflineMode,
                 isModelDownloaded = isModelDownloaded,
                 onSwitchToOffline = onSwitchToOffline,
                 context = context,
-                isStreaming = isLoading && message === messageList.lastOrNull() && message.Role == "Model"
+                isStreaming = !isImageResult && isLoading && message === messageList.lastOrNull() && message.Role == "Model"
             )
+            if (isImageResult) imageCard(message)
         }
 
         // Once the streamed assistant bubble exists, keep the typing indicator
@@ -2246,7 +2344,7 @@ fun MessageList(
                     Box(
                         modifier = Modifier
                             .widthIn(max = (LocalConfiguration.current.screenWidthDp * 0.82f).dp)
-                            .border(1.dp, assistantBubbleBorder, typingShape)
+                            .border(1.dp, ui.assistantBubbleBorder, typingShape)
                             .clip(typingShape)
                             .background(
                                 Brush.verticalGradient(
@@ -2269,7 +2367,6 @@ private fun ChatMessageRow(
     message: Response,
     screenWidthDp: Int,
     bubbleTextStyle: TextStyle,
-    assistantBubbleBorder: Color,
     ui: CherryUiColors,
     isOfflineMode: Boolean,
     isModelDownloaded: Boolean,
@@ -2283,14 +2380,13 @@ private fun ChatMessageRow(
     if (!isUser && message.message.isBlank()) return
     val isLimitMessage = message.isLimitExhaustedMessage()
     val textColor = if (isUser) Color.White else ui.textPrimary
-    val maxBubbleWidth = (screenWidthDp * if (isUser) 0.82f else 0.96f).dp
-    val bubbleShape = RoundedCornerShape(
-        topStart = 20.dp,
-        topEnd = 20.dp,
-        bottomStart = if (isUser) 20.dp else 6.dp,
-        bottomEnd = if (isUser) 6.dp else 20.dp
-    )
+    val maxBubbleWidth = (screenWidthDp * 0.8f).dp
+    val bubbleShape = RoundedCornerShape(22.dp)
     val displayText = message.message.trim()
+    // Live replies parse markdown synchronously (no empty first frame); history
+    // rows keep the async path so opening a long chat stays cheap.
+    var wasStreaming by remember { mutableStateOf(isStreaming) }
+    if (isStreaming && !wasStreaming) wasStreaming = true
 
     Column(
         modifier = Modifier
@@ -2302,86 +2398,63 @@ private fun ChatMessageRow(
             horizontalArrangement =
                 if (isUser) Arrangement.End else Arrangement.Start
         ) {
-            Box(
-                modifier = Modifier
-                    .widthIn(max = maxBubbleWidth)
-                    .then(
-                        if (!isUser && !ui.assistantPlainOnDark) {
-                            Modifier.border(1.dp, assistantBubbleBorder, bubbleShape)
-                        } else if (isUser) {
-                            Modifier
-                        } else {
-                            Modifier
-                        }
+            if (isUser) {
+                Column(
+                    modifier = Modifier.widthIn(max = maxBubbleWidth),
+                    horizontalAlignment = Alignment.End,
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    message.attachments.forEach { attachment ->
+                        key(attachment.id) { AttachmentPreview(attachment, context) }
+                    }
+                    if (displayText.isNotBlank()) {
+                        Text(
+                            text = displayText,
+                            color = textColor,
+                            style = bubbleTextStyle.copy(lineHeight = 23.sp),
+                            modifier = Modifier.clip(bubbleShape)
+                                .background(Brush.horizontalGradient(listOf(ui.userBubbleStart, ui.userBubbleEnd)))
+                                .padding(horizontal = 17.dp, vertical = 11.dp)
+                        )
+                    }
+                }
+            } else {
+                Column(Modifier.fillMaxWidth().padding(top = 10.dp)) {
+                    // One renderer for streaming AND the finished message, so
+                    // the tree never changes when generation ends (no reflow).
+                    StreamingAssistantMarkdownContent(
+                        markdown = displayText,
+                        textColor = textColor,
+                        linkColor = ui.link,
+                        baseStyle = bubbleTextStyle,
+                        codeBackgroundHint = ui.codeBackground,
+                        immediate = wasStreaming
                     )
-                    .clip(bubbleShape)
-                    .background(
-                        when {
-                            isUser -> Brush.horizontalGradient(
-                                listOf(ui.userBubbleStart, ui.userBubbleEnd)
-                            )
-                            ui.assistantPlainOnDark -> Brush.linearGradient(
-                                listOf(Color.Transparent, Color.Transparent)
-                            )
-                            else -> Brush.verticalGradient(
-                                listOf(ui.assistantBubbleStart, ui.assistantBubbleEnd)
-                            )
-                        }
-                    )
-                    .padding(horizontal = if (!isUser && ui.assistantPlainOnDark) 0.dp else 14.dp, vertical = 10.dp)
-            ) {
-                if (isUser) {
-                    Text(
-                        text = displayText,
-                        color = textColor,
-                        style = bubbleTextStyle,
-                        softWrap = true
-                    )
-                } else {
-                    Column(modifier = Modifier.fillMaxWidth()) {
-                        if (isStreaming) {
-                            StreamingAssistantMarkdownContent(
-                                markdown = displayText,
-                                textColor = textColor,
-                                linkColor = ui.link,
-                                baseStyle = bubbleTextStyle,
-                                codeBackgroundHint = ui.codeBackground
-                            )
-                        } else {
-                            AssistantMarkdownContent(
-                                markdown = displayText,
-                                textColor = textColor,
-                                linkColor = ui.link,
-                                baseStyle = bubbleTextStyle,
-                                codeBackgroundHint = ui.codeBackground
-                            )
-                        }
-                        if (displayText.isNotBlank()) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(top = 4.dp),
-                                horizontalArrangement = Arrangement.End,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                IconButton(
-                                    onClick = {
-                                        val clipboard =
-                                            context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                        clipboard.setPrimaryClip(
-                                            ClipData.newPlainText("Assistant reply", displayText)
-                                        )
-                                        Toast.makeText(context, "Copied to clipboard", Toast.LENGTH_SHORT).show()
-                                    },
-                                    modifier = Modifier.size(32.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Outlined.ContentCopy,
-                                        contentDescription = "Copy response",
-                                        tint = ui.iconMuted,
-                                        modifier = Modifier.size(17.dp)
+                    if (displayText.isNotBlank()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 4.dp),
+                            horizontalArrangement = Arrangement.End,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            IconButton(
+                                onClick = {
+                                    val clipboard =
+                                        context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                    clipboard.setPrimaryClip(
+                                        ClipData.newPlainText("Assistant reply", displayText)
                                     )
-                                }
+                                    Toast.makeText(context, "Copied to clipboard", Toast.LENGTH_SHORT).show()
+                                },
+                                modifier = Modifier.size(32.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.ContentCopy,
+                                    contentDescription = "Copy response",
+                                    tint = ui.iconMuted,
+                                    modifier = Modifier.size(17.dp)
+                                )
                             }
                         }
                     }
@@ -2592,6 +2665,143 @@ fun TypingIndicator(accent: Color = Color(0xFF5B4DFF)) {
                     .clip(CircleShape)
                     .background(accent.copy(alpha = 0.5f))
             )
+        }
+    }
+}
+
+@Composable
+private fun DraftAttachments(attachments: List<ChatAttachment>, onRemove: (ChatAttachment) -> Unit) {
+    val context = LocalContext.current
+    val ui = cherryUiColors()
+    val scroll = rememberScrollState()
+    LaunchedEffect(attachments.last().id) {
+        scroll.scrollTo(scroll.maxValue)
+    }
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp).horizontalScroll(scroll),
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        attachments.forEach { attachment ->
+            key(attachment.id) {
+                val isImage = attachment.type == "image"
+                val thumbnail by produceState<android.graphics.Bitmap?>(null, attachment.id) {
+                    if (isImage) {
+                        value = withContext(Dispatchers.IO) {
+                            runCatching { ChatAttachmentStore.thumbnail(context, attachment, 384) }.getOrNull()
+                        }
+                    }
+                }
+                Box(
+                    modifier = Modifier.size(if (isImage) 92.dp else 116.dp, 104.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(ui.composerControl),
+                    contentAlignment = Alignment.Center
+                ) {
+                    val image = thumbnail
+                    if (image != null) {
+                        Image(
+                            bitmap = image.asImageBitmap(),
+                            contentDescription = attachment.name,
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else if (isImage) {
+                        Icon(Icons.Outlined.Image, attachment.name, tint = ui.iconMuted)
+                    } else {
+                        Column(
+                            modifier = Modifier.align(Alignment.BottomStart).padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(Icons.Outlined.PictureAsPdf, "PDF", tint = ui.accent)
+                            Text(
+                                text = attachment.name,
+                                color = ui.textPrimary,
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    IconButton(
+                        onClick = { onRemove(attachment) },
+                        modifier = Modifier.align(Alignment.TopEnd)
+                    ) {
+                        Box(
+                            modifier = Modifier.size(28.dp).background(Color.Black.copy(alpha = 0.72f), CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Close,
+                                contentDescription = "Remove ${attachment.name}",
+                                tint = Color.White,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AttachmentPreview(attachment: ChatAttachment, context: Context) {
+    val ui = cherryUiColors()
+    val exists by produceState<Boolean?>(null, attachment.id) {
+        value = withContext(Dispatchers.IO) { ChatAttachmentStore.exists(context, attachment) }
+    }
+    val isImage = attachment.type == "image"
+    val thumbnail by produceState<android.graphics.Bitmap?>(null, attachment.id, exists) {
+        if (exists == true && isImage) {
+            value = withContext(Dispatchers.IO) {
+                runCatching { ChatAttachmentStore.thumbnail(context, attachment, 960) }.getOrNull()
+            }
+        }
+    }
+    val image = thumbnail
+    if (image == null) {
+        val missing = if (exists == false) " � attachment not on this device" else ""
+        Row(
+            modifier = Modifier.clip(RoundedCornerShape(16.dp)).background(ui.composerControl).padding(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(if (isImage) Icons.Outlined.Image else Icons.Outlined.PictureAsPdf, null, tint = ui.iconMuted)
+            Text(attachment.name + missing, color = ui.textPrimary, fontSize = 14.sp)
+        }
+        return
+    }
+
+    var expanded by remember { mutableStateOf(false) }
+    val ratio = image.width.toFloat() / image.height
+    Image(
+        bitmap = image.asImageBitmap(),
+        contentDescription = attachment.name,
+        modifier = Modifier.widthIn(max = 260.dp).heightIn(max = 340.dp)
+            .aspectRatio(ratio).clip(RoundedCornerShape(18.dp))
+            .clickable { expanded = true },
+        contentScale = ContentScale.Fit
+    )
+    if (expanded) {
+        Dialog(
+            onDismissRequest = { expanded = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            Box(Modifier.fillMaxSize().background(Color.Black).clickable { expanded = false }) {
+                Image(
+                    bitmap = image.asImageBitmap(),
+                    contentDescription = attachment.name,
+                    modifier = Modifier.fillMaxSize(),
+                    contentScale = ContentScale.Fit
+                )
+                IconButton(
+                    onClick = { expanded = false },
+                    modifier = Modifier.align(Alignment.TopEnd).padding(16.dp)
+                        .background(Color.Black.copy(alpha = 0.6f), CircleShape)
+                ) {
+                    Icon(Icons.Outlined.Close, "Close image", tint = Color.White)
+                }
+            }
         }
     }
 }

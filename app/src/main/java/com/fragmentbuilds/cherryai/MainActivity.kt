@@ -88,6 +88,7 @@ class MainActivity : ComponentActivity() {
         // Free-tier backend sleeps when idle: wake it as soon as the app is visible
         // (runs during the splash) so the first message isn't slow.
         viewmodel.warmUpBackend()
+        viewmodel.resumeImages()
         viewmodel.registerPushIfNeeded(applicationContext)
         val user = FirebaseAuth.getInstance().currentUser ?: return
         if (!user.isEmailVerified && user.providerData.any {

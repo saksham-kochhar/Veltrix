@@ -6,6 +6,9 @@
    See https://developer.android.com/about/versions/12/backup-restore
 -->
 <full-backup-content>
+    <exclude domain="file" path="media/" />
+    <exclude domain="file" path="offline_models/" />
+    <exclude domain="file" path="Qwen2.5-1.5B-Instruct_seq128_q8_ekv4096.task" />
     <!--
    <include domain="sharedpref" path="."/>
    <exclude domain="sharedpref" path="device.xml"/>

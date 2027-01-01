@@ -2,6 +2,7 @@ package com.fragmentbuilds.cherryai.Navigation
 
 object Routes {
     val Home = "Home"
+    val media = "Media"
     val Auth = "Authentication"
     val verification = "verfication"
     val account = "Account"

@@ -40,8 +40,6 @@ data class CherryUiColors(
     val drawerTitle: Color,
     val drawerMuted: Color,
     val drawerNewChatBg: Color,
-    val drawerIconBg: Color,
-    val drawerIconTint: Color,
 )
 
 val LocalCherryUiColors = staticCompositionLocalOf { CherryUiLight }
@@ -81,8 +79,6 @@ val CherryUiLight = CherryUiColors(
     drawerTitle = Color(0xFF1A1C2E),
     drawerMuted = Color(0xFF9E9E9E),
     drawerNewChatBg = Color(0xFFF0EEFF),
-    drawerIconBg = Color(0xFFF0F0F5),
-    drawerIconTint = Color(0xFFB0B0BC),
 )
 
 /** Dark palette tuned for high-contrast charcoal surfaces and vivid violet actions. */
@@ -120,8 +116,6 @@ val CherryUiDark = CherryUiColors(
     drawerTitle = Color(0xFFFFFFFF),
     drawerMuted = Color(0xFFB1B1BC),
     drawerNewChatBg = Color(0xFF24212F),
-    drawerIconBg = Color(0xFF202025),
-    drawerIconTint = Color(0xFFB1B1BC),
 )
 
 @Composable
